@@ -21,6 +21,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+
+data class PortraitSidecarData(
+    val cleanSharpBitmap: Bitmap,
+    val depthAlphaBitmap: Bitmap,
+    val initialFStop: Float,
+    val initialFocusDepth: Float,
+    val initialBokehStyle: Int
+)
+
 class MediaExportManager(private val context: Context) {
 
     private fun timestamp(): String =
@@ -241,6 +250,108 @@ class MediaExportManager(private val context: Context) {
             context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
             }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun portraitSidecarDir(): File {
+        val dir = File(context.filesDir, "portrait_depth_studio")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun sidecarKeyFromName(displayName: String): String {
+        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_\-]"), "_")
+    }
+
+    fun getDisplayNameForUri(uri: Uri): String? {
+        return try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Images.Media.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Saves the unblurred 4-frame merged clean sharp image + lossless RGB Depth/HairAlpha map
+     * so the Adaptive Gallery supports real-time post-capture f/1.4-f/16 aperture & tap-to-refocus!
+     */
+    fun savePortraitSidecar(
+        savedPhotoUri: Uri,
+        cleanSharpBitmap: Bitmap,
+        depthAlphaBitmap: Bitmap,
+        initialFStop: Float,
+        initialFocusDepth: Float,
+        initialBokehStyle: Int
+    ) {
+        val name = getDisplayNameForUri(savedPhotoUri) ?: return
+        val key = sidecarKeyFromName(name)
+        val dir = portraitSidecarDir()
+        try {
+            File(dir, "${key}_clean.jpg").outputStream().use { out ->
+                cleanSharpBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+            // Lossless PNG preserves exact 8-bit Hair Alpha (R) and Continuous Physical Depth (G)
+            File(dir, "${key}_depth.png").outputStream().use { out ->
+                depthAlphaBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            File(dir, "${key}_meta.txt").writeText("$initialFStop,$initialFocusDepth,$initialBokehStyle")
+        } catch (_: Exception) {
+        }
+    }
+
+    fun hasPortraitSidecar(displayName: String): Boolean {
+        val key = sidecarKeyFromName(displayName)
+        val dir = portraitSidecarDir()
+        return File(dir, "${key}_clean.jpg").exists() && File(dir, "${key}_depth.png").exists()
+    }
+
+    fun loadPortraitSidecar(displayName: String, maxDimension: Int = 1400): PortraitSidecarData? {
+        val key = sidecarKeyFromName(displayName)
+        val dir = portraitSidecarDir()
+        val cleanFile = File(dir, "${key}_clean.jpg")
+        val depthFile = File(dir, "${key}_depth.png")
+        if (!cleanFile.exists() || !depthFile.exists()) return null
+
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(cleanFile.absolutePath, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > maxDimension || bounds.outHeight / sample > maxDimension) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val clean = BitmapFactory.decodeFile(cleanFile.absolutePath, opts) ?: return null
+            val depth = BitmapFactory.decodeFile(depthFile.absolutePath, opts) ?: run {
+                clean.recycle()
+                return null
+            }
+
+            var fStop = 2.0f
+            var focusDepth = 0.04f
+            var style = 0
+            val metaFile = File(dir, "${key}_meta.txt")
+            if (metaFile.exists()) {
+                val parts = metaFile.readText().trim().split(",")
+                if (parts.size >= 3) {
+                    fStop = parts[0].toFloatOrNull() ?: 2.0f
+                    focusDepth = parts[1].toFloatOrNull() ?: 0.04f
+                    style = parts[2].toIntOrNull() ?: 0
+                }
+            }
+            PortraitSidecarData(clean, depth, fStop, focusDepth, style)
         } catch (_: Exception) {
             null
         }

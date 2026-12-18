@@ -55,7 +55,16 @@ data class LiveHardwareTelemetry(
     val focusStatus: FocusStatus,
     val iso: Int?,
     val exposureTimeNs: Long?,
-    val aeLocked: Boolean
+    val aeLocked: Boolean,
+    val focusDiopter: Float? = null
+)
+
+data class Portrait8FrameCaptureResult(
+    val hiResFrames: List<Bitmap>,
+    val depthFrames: List<Bitmap>,
+    val depthDiopters: FloatArray,
+    val subjectDiopter: Float,
+    val usedPhysicalFocusSweep: Boolean
 )
 
 data class CapturedHdrFrame(
@@ -112,6 +121,8 @@ class ProCamera2Controller(private val context: Context) {
     private var lastMeteredIso: Int = 200
     @Volatile
     private var lastMeteredExposureNs: Long = 16_666_666L
+    @Volatile
+    private var lastMeteredFocusDiopter: Float = 1.2f
 
     private var autoReturnContinuousAfRunnable: Runnable? = null
     private var delayedAeLockRunnable: Runnable? = null
@@ -128,9 +139,11 @@ class ProCamera2Controller(private val context: Context) {
             val aeLocked = result.get(CaptureResult.CONTROL_AE_LOCK) == true
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val focusDiopter = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
 
             if (iso != null && iso > 0) lastMeteredIso = iso
             if (expNs != null && expNs > 0L) lastMeteredExposureNs = expNs
+            if (focusDiopter != null && focusDiopter >= 0f) lastMeteredFocusDiopter = focusDiopter
 
             if (pendingAeLockAfterFocus && isAeAfLocked && !isActivelyDraggingEv) {
                 val settled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
@@ -160,7 +173,8 @@ class ProCamera2Controller(private val context: Context) {
                         focusStatus = status,
                         iso = iso,
                         exposureTimeNs = expNs,
-                        aeLocked = aeLocked
+                        aeLocked = aeLocked,
+                        focusDiopter = focusDiopter
                     )
                 )
             }
@@ -267,12 +281,17 @@ class ProCamera2Controller(private val context: Context) {
         val evStepRational = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
         val evStep = evStepRational?.toFloat()?.takeIf { it > 0f } ?: (1f / 3f)
 
+        val minFocusDiopters = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        val supportsFocusControl = minFocusDiopters > 0.2f
+
         return HardwareCapabilities(
             hardwareLevelName = levelName,
             supportsMaxSensorMode = hasDistinctMaxRes || maxMp >= 24f,
             supportsRawDng = supportsRaw,
             supports10BitLog = supports10Bit,
             supportsManualExposureBracket = supportsManualSensor,
+            supportsFocusDistanceControl = supportsFocusControl,
+            minFocusDistanceDiopters = minFocusDiopters,
             maxSensorWidth = maxSize.width,
             maxSensorHeight = maxSize.height,
             maxSensorMegapixels = maxMp,
@@ -1092,6 +1111,162 @@ class ProCamera2Controller(private val context: Context) {
         }
 
         return results
+    }
+
+    // =========================================================================
+    // PART 3: REAL 8-FRAME PORTRAIT HARDWARE CAPTURE
+    //   Phase A: 4 High-Res Detail Frames locked cleanly on the subject plane
+    //   Phase B: 4 Physical Focus-Sweep Depth Frames across real lens diopters
+    //            (Near -> Subject -> Mid-Background -> Infinity) with VCM settle!
+    // =========================================================================
+    suspend fun capturePortrait8FrameSequence(
+        maxDecodeDimension: Int = 2200,
+        onProgress: (stage: String, detail: String, fraction: Float) -> Unit
+    ): Portrait8FrameCaptureResult {
+        val device = cameraDevice ?: return Portrait8FrameCaptureResult(emptyList(), emptyList(), FloatArray(0), 1f, false)
+        val session = captureSession ?: return Portrait8FrameCaptureResult(emptyList(), emptyList(), FloatArray(0), 1f, false)
+        val reader = jpegReader ?: return Portrait8FrameCaptureResult(emptyList(), emptyList(), FloatArray(0), 1f, false)
+        val chars = currentCharacteristics ?: return Portrait8FrameCaptureResult(emptyList(), emptyList(), FloatArray(0), 1f, false)
+        val handler = bgHandler ?: return Portrait8FrameCaptureResult(emptyList(), emptyList(), FloatArray(0), 1f, false)
+
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val minFocusDiopter = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        val canSweepFocus = minFocusDiopter > 0.35f
+        val anchorDiopter = lastMeteredFocusDiopter.coerceIn(0.15f, max(0.5f, minFocusDiopter))
+
+        val hiResFrames = mutableListOf<Bitmap>()
+        val depthFrames = mutableListOf<Bitmap>()
+        val actualDiopters = mutableListOf<Float>()
+
+        suspend fun snapOne(
+            manualDiopter: Float?,
+            disableSharpening: Boolean
+        ): Pair<Bitmap?, Float> {
+            val imgDef = CompletableDeferred<Bitmap?>()
+            val resDef = CompletableDeferred<TotalCaptureResult?>()
+
+            reader.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage()
+                if (img != null) {
+                    try {
+                        val buf = img.planes[0].buffer
+                        val bytes = ByteArray(buf.remaining())
+                        buf.get(bytes)
+                        imgDef.complete(decodeScaledAndRotated(bytes, maxDecodeDimension, sensorOrientation, isFront))
+                    } catch (_: Exception) {
+                        imgDef.complete(null)
+                    } finally {
+                        img.close()
+                    }
+                }
+            }, handler)
+
+            // If sweeping physical lens diopter, drive preview actuator first so VCM settles cleanly!
+            if (manualDiopter != null && previewBuilder != null) {
+                try {
+                    previewBuilder!!.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    previewBuilder!!.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualDiopter)
+                    session.setRepeatingRequest(previewBuilder!!.build(), repeatingCaptureCallback, handler)
+                    delay(85L)
+                } catch (_: Exception) {
+                }
+            }
+
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                applyActiveControlsToBuilder(this, isVideo = false)
+                if (manualDiopter != null) {
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, manualDiopter)
+                }
+                if (disableSharpening) {
+                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                }
+                set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+            }
+
+            session.capture(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        resDef.complete(result)
+                    }
+                },
+                handler
+            )
+
+            val bmp = withTimeoutOrNull(3500L) { imgDef.await() }
+            val res = withTimeoutOrNull(1200L) { resDef.await() }
+            val reportedDiopter = res?.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: (manualDiopter ?: anchorDiopter)
+            return bmp to reportedDiopter
+        }
+
+        try {
+            // PHASE A: 4 High-Res Sharp Detail Frames right at the subject focus plane
+            for (i in 0 until 4) {
+                onProgress(
+                    "Portrait 8F • High-Res Detail (${i + 1}/4)",
+                    "Locking crisp subject & flying hair detail",
+                    0.05f + i * 0.08f
+                )
+                val (bmp, _) = snapOne(
+                    manualDiopter = if (canSweepFocus) anchorDiopter else null,
+                    disableSharpening = true
+                )
+                if (bmp != null) hiResFrames.add(bmp)
+            }
+
+            // PHASE B: 4 Physical Focus-Sweep Depth Frames (Near -> Subject -> Mid-BG -> Infinity)
+            val targetDiopters = if (canSweepFocus) {
+                listOf(
+                    (anchorDiopter * 1.45f).coerceIn(anchorDiopter + 0.15f, minFocusDiopter) to "Near Foreground",
+                    anchorDiopter to "Subject Plane",
+                    (anchorDiopter * 0.42f).coerceAtLeast(0.05f) to "Mid Background",
+                    0.0f to "Far Infinity"
+                )
+            } else {
+                List(4) { idx -> 0.0f to "Depth Sample ${idx + 1}" }
+            }
+
+            for ((idx, pair) in targetDiopters.withIndex()) {
+                val (diopter, planeLabel) = pair
+                onProgress(
+                    "Portrait 8F • Optical Depth (${idx + 1}/4)",
+                    "Focus Sweep: $planeLabel (${String.format("%.2f", diopter)}D)",
+                    0.38f + idx * 0.08f
+                )
+                val (bmp, actualD) = snapOne(
+                    manualDiopter = if (canSweepFocus) diopter else null,
+                    disableSharpening = false
+                )
+                if (bmp != null) {
+                    depthFrames.add(bmp)
+                    actualDiopters.add(actualD)
+                }
+            }
+        } finally {
+            // Restore normal repeating preview AF cleanly
+            previewBuilder?.let { pb ->
+                applyActiveControlsToBuilder(pb, isVideo = mediaRecorder != null)
+                try {
+                    session.setRepeatingRequest(pb.build(), repeatingCaptureCallback, handler)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        return Portrait8FrameCaptureResult(
+            hiResFrames = hiResFrames,
+            depthFrames = depthFrames,
+            depthDiopters = actualDiopters.toFloatArray(),
+            subjectDiopter = anchorDiopter,
+            usedPhysicalFocusSweep = canSweepFocus
+        )
     }
 
     suspend fun captureFrameBurst(

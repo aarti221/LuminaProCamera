@@ -16,7 +16,9 @@ import kotlin.math.min
 data class PortraitMaskResult(
     val confidence: FloatArray,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val personDetected: Boolean,
+    val personCoverage: Float
 )
 
 class AiVisionAnalyzer {
@@ -128,6 +130,11 @@ class AiVisionAnalyzer {
         )
     }
 
+    /**
+     * Generates a real neural person segmentation probability map via ML Kit.
+     * NEVER fakes an oval mask if no person is present — instead sets personDetected = false
+     * so the C++ Depth-from-Defocus engine isolates real physical objects/pets at the tapped focus plane!
+     */
     suspend fun generatePortraitMask(bitmap: Bitmap): PortraitMaskResult {
         return try {
             val input = InputImage.fromBitmap(bitmap, 0)
@@ -137,23 +144,29 @@ class AiVisionAnalyzer {
             val buffer = mask.buffer
             buffer.rewind()
             val floats = FloatArray(mw * mh)
+            var personPx = 0
             for (i in floats.indices) {
-                floats[i] = buffer.float.coerceIn(0f, 1f)
+                val c = buffer.float.coerceIn(0f, 1f)
+                floats[i] = c
+                if (c > 0.55f) personPx++
             }
-            PortraitMaskResult(floats, mw, mh)
+            val coverage = personPx.toFloat() / floats.size.coerceAtLeast(1).toFloat()
+            val detected = coverage in 0.02f..0.94f
+            PortraitMaskResult(
+                confidence = floats,
+                width = mw,
+                height = mh,
+                personDetected = detected,
+                personCoverage = coverage
+            )
         } catch (_: Exception) {
-            val mw = 128
-            val mh = 128
-            val floats = FloatArray(mw * mh)
-            for (y in 0 until mh) {
-                for (x in 0 until mw) {
-                    val nx = (x.toFloat() / mw - 0.5f) / 0.32f
-                    val ny = (y.toFloat() / mh - 0.52f) / 0.44f
-                    val d = nx * nx + ny * ny
-                    floats[y * mw + x] = (1.15f - d).coerceIn(0f, 1f)
-                }
-            }
-            PortraitMaskResult(floats, mw, mh)
+            PortraitMaskResult(
+                confidence = FloatArray(1) { 0f },
+                width = 1,
+                height = 1,
+                personDetected = false,
+                personCoverage = 0f
+            )
         }
     }
 

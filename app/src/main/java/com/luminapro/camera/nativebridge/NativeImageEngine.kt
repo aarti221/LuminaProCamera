@@ -7,17 +7,17 @@ object NativeImageEngine {
         System.loadLibrary("luminapro_native")
     }
 
-    // Part 2: Real Streaming Full-Sensor (50MP/64MP/108MP+) Multi-Exposure HDR + Super-Resolution
+    // Part 2: Streaming Full-Sensor (50MP/64MP/108MP+) Multi-Exposure HDR + Super-Resolution
     external fun nativeComputeSharpnessAndExposure(
         proxyBitmap: Bitmap,
-        outMetrics: FloatArray // [0]=sharpness, [1]=meanLuma, [2]=highlightClipRatio, [3]=shadowCrushRatio
+        outMetrics: FloatArray
     ): Boolean
 
     external fun nativeEstimateGradientShift(
         refProxy: Bitmap,
         curProxy: Bitmap,
-        outShiftXY: FloatArray // [0]=dx, [1]=dy in proxy pixel space
-    ): Float // alignment confidence 0..1
+        outShiftXY: FloatArray
+    ): Float
 
     external fun nativeCreateHdrMfsrSession(
         outWidth: Int,
@@ -29,7 +29,7 @@ object NativeImageEngine {
         frameBitmap: Bitmap,
         shiftX: Float,
         shiftY: Float,
-        exposureRatio: Float, // actual linear exposure multiplier relative to anchor frame (e.g., 0.25 for -2EV, 4.0 for +2EV)
+        exposureRatio: Float,
         isReference: Boolean
     ): Boolean
 
@@ -42,7 +42,35 @@ object NativeImageEngine {
 
     external fun nativeDestroyHdrMfsrSession(sessionHandle: Long)
 
-    // Legacy burst entry point (kept for compatibility)
+    // Part 3: Real Hardware 8-Frame Pro Portrait (4 High-Res + 4 Optical Focus-Sweep Depth)
+    // Outputs BOTH the crisp 4-frame merged clean subject AND the packed RGB Depth+HairAlpha map
+    // (R = RGB-Guided Hair Alpha Matte, G = Physical Continuous Depth 0..1, B = Core Subject Mask)
+    external fun nativeBuildPortrait8FrameMaps(
+        hiResFrames: Array<Bitmap>,
+        depthFrames: Array<Bitmap>,
+        depthDiopters: FloatArray,
+        subjectDiopter: Float,
+        maskData: FloatArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        personDetected: Boolean,
+        tapFocusNormX: Float,
+        tapFocusNormY: Float,
+        outCleanSharpBitmap: Bitmap,
+        outDepthAlphaBitmap: Bitmap
+    ): Boolean
+
+    // Part 3: Physical Variable-Aperture Optical Bokeh Renderer (used both at capture AND live in Gallery Refocus!)
+    external fun nativeRenderPortraitBokeh(
+        cleanSharpBitmap: Bitmap,
+        depthAlphaBitmap: Bitmap,
+        outputBitmap: Bitmap,
+        fStop: Float,
+        focusDepth: Float,       // 0.0 = subject foreground, 1.0 = far background (tap anywhere in Gallery!)
+        bokehStyle: Int          // 0 = Natural Optical, 1 = Leica Noctilux Swirl, 2 = Creamy Studio
+    ): Boolean
+
+    // Legacy compatibility wrappers
     external fun nativeSuperResolveBurst(
         inputBitmaps: Array<Bitmap>,
         outputBitmap: Bitmap,

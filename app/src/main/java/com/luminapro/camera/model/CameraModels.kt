@@ -26,6 +26,12 @@ enum class ColorProfile(val label: String, val lutIndex: Int) {
     LEICA_MONOCHROM("Monochrom", 5)
 }
 
+enum class BokehStyle(val label: String, val styleIndex: Int) {
+    NATURAL_OPTICAL("Natural Optical", 0),
+    LEICA_SWIRL("Leica Noctilux", 1),
+    CREAMY_STUDIO("Creamy Studio", 2)
+}
+
 enum class FlashSetting(val label: String) {
     OFF("OFF"),
     AUTO("AUTO"),
@@ -53,6 +59,7 @@ data class FocusExposureState(
     val isDraggingExposure: Boolean = false,
     val liveIso: Int? = null,
     val liveExposureNs: Long? = null,
+    val liveFocusDiopter: Float? = null,
     val interactionId: Long = 0L
 ) {
     val evStops: Float
@@ -116,6 +123,8 @@ data class HardwareCapabilities(
     val supportsRawDng: Boolean = false,
     val supports10BitLog: Boolean = false,
     val supportsManualExposureBracket: Boolean = false,
+    val supportsFocusDistanceControl: Boolean = false,
+    val minFocusDistanceDiopters: Float = 0f,
     val maxSensorWidth: Int = 4032,
     val maxSensorHeight: Int = 3024,
     val maxSensorMegapixels: Float = 12f,
@@ -140,6 +149,7 @@ data class CameraUiState(
     val superResFrameCount: Int = 8,
     val hdrBracketingEnabled: Boolean = true,
     val portraitFStop: Float = 2.0f,
+    val portraitBokehStyle: BokehStyle = BokehStyle.NATURAL_OPTICAL,
     val videoBitrateMbps: Int = 100,
     val logVideoEnabled: Boolean = true,
     val isRecordingVideo: Boolean = false,

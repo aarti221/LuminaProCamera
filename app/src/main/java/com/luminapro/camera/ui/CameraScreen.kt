@@ -640,25 +640,53 @@ fun CameraScreen(
                     }
                 }
                 CaptureMode.PORTRAIT_8F -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = "f/${String.format("%.1f", state.portraitFStop)}",
-                            color = AppleGold,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Slider(
-                            value = state.portraitFStop,
-                            onValueChange = { viewModel.setPortraitFStop(it) },
-                            valueRange = 1.4f..16.0f,
-                            modifier = Modifier.weight(1f),
-                            colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
-                        )
-                        Text("8F HAIR MATTE", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PillToggle(
+                                label = state.portraitBokehStyle.label,
+                                active = true,
+                                accent = LeicaRed,
+                                onClick = { viewModel.cyclePortraitBokehStyle() }
+                            )
+                            val focusHint = if (state.capabilities.supportsFocusDistanceControl) {
+                                "4 DETAIL + 4 OPTICAL DEPTH SWEEP"
+                            } else {
+                                "8F RGB HAIR-STRAND MATTE"
+                            }
+                            Text(
+                                text = focusHint,
+                                color = MintOptimal.copy(alpha = 0.9f),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "f/${String.format("%.1f", state.portraitFStop)}",
+                                color = AppleGold,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Slider(
+                                value = state.portraitFStop,
+                                onValueChange = { viewModel.setPortraitFStop(it) },
+                                valueRange = 1.4f..16.0f,
+                                modifier = Modifier.weight(1f),
+                                colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
+                            )
+                            Text("BOKEH", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
+                        }
                     }
                 }
                 CaptureMode.CINEMATIC_VIDEO -> {

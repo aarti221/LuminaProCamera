@@ -68,7 +68,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     focusExposure = fe.copy(
                         focusStatus = resolvedStatus,
                         liveIso = telemetry.iso,
-                        liveExposureNs = telemetry.exposureTimeNs
+                        liveExposureNs = telemetry.exposureTimeNs,
+                        liveFocusDiopter = telemetry.focusDiopter
                     )
                 )
             }
@@ -200,6 +201,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setPortraitFStop(fStop: Float) {
         _uiState.update { it.copy(portraitFStop = fStop.coerceIn(1.4f, 16.0f)) }
+    }
+
+    fun cyclePortraitBokehStyle() {
+        val entries = BokehStyle.entries
+        val next = entries[(_uiState.value.portraitBokehStyle.ordinal + 1) % entries.size]
+        _uiState.update { it.copy(portraitBokehStyle = next) }
+        showToast("Portrait Lens: ${next.label}")
     }
 
     fun setVideoBitrate(mbps: Int) {
@@ -830,51 +838,52 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // =========================================================================
+    // PART 3: REAL HARDWARE 8-FRAME PRO PORTRAIT PIPELINE
+    //   • 4 High-Res Sharp Subject Frames + 4 Physical Lens Focus-Sweep Depth Frames
+    //   • ML Kit Person Mask + C++ 3-Channel RGB Color-Guided Hair-Strand Matting
+    //   • Real Depth-from-Defocus (DFD) Object Isolation when no person is in frame (ZERO fake oval!)
+    //   • Saves companion Depth+Clean sidecar for live Post-Capture Refocus & f-Stop in Gallery!
+    // =========================================================================
     private fun runPortrait8FrameCapture() {
         val state = _uiState.value
+        val fStop = state.portraitFStop
+        val bokehStyle = state.portraitBokehStyle
+        val tapX = if (state.focusExposure.isVisible) state.focusExposure.normalizedX else 0.5f
+        val tapY = if (state.focusExposure.isVisible) state.focusExposure.normalizedY else 0.5f
+
         viewModelScope.launch(Dispatchers.Default) {
             _uiState.update {
                 it.copy(
                     isProcessing = true,
-                    processingTitle = "Portrait 8F: Capturing 4 High-Res frames...",
-                    processingSubtitle = "Preparing 4 Detail + 4 Depth frames",
-                    processingProgress = 0.05f
+                    processingTitle = "Portrait 8F: Initializing Optical Focus Sweep...",
+                    processingSubtitle = "4 High-Res Detail + 4 Real Diopter Depth Frames",
+                    processingProgress = 0.04f
                 )
             }
-            val hiResFrames = mutableListOf<Bitmap>()
-            val depthFrames = mutableListOf<Bitmap>()
-            try {
-                hiResFrames.addAll(
-                    cameraController.captureFrameBurst(
-                        frameCount = 4,
-                        disableIspSharpening = true,
-                        focusOffsetSweep = false,
-                        maxDecodeDimension = 2048
-                    ) { idx, _ ->
-                        _uiState.update {
-                            it.copy(
-                                processingTitle = "Portrait: High-Res Detail frame $idx/4...",
-                                processingProgress = 0.05f + idx * 0.08f
-                            )
-                        }
-                    }
-                )
 
-                depthFrames.addAll(
-                    cameraController.captureFrameBurst(
-                        frameCount = 4,
-                        disableIspSharpening = false,
-                        focusOffsetSweep = true,
-                        maxDecodeDimension = 2048
-                    ) { idx, _ ->
-                        _uiState.update {
-                            it.copy(
-                                processingTitle = "Portrait: Depth-Field frame $idx/4...",
-                                processingProgress = 0.37f + idx * 0.07f
-                            )
-                        }
+            var hiResFrames: List<Bitmap> = emptyList()
+            var depthFrames: List<Bitmap> = emptyList()
+            var cleanSharpBmp: Bitmap? = null
+            var depthAlphaBmp: Bitmap? = null
+            var bokehOutBmp: Bitmap? = null
+
+            try {
+                // Phase 1 & 2: Capture 4 High-Res + 4 Real Physical Focus-Sweep Depth Frames
+                val capture = cameraController.capturePortrait8FrameSequence(
+                    maxDecodeDimension = 2200
+                ) { stage, detail, frac ->
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = stage,
+                            processingSubtitle = detail,
+                            processingProgress = frac
+                        )
                     }
-                )
+                }
+
+                hiResFrames = capture.hiResFrames
+                depthFrames = capture.depthFrames
 
                 if (hiResFrames.isEmpty()) {
                     finishCapture(null, "Portrait capture failed")
@@ -884,43 +893,114 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val w = hiResFrames[0].width
                 val h = hiResFrames[0].height
 
+                // Phase 3: Real Neural Person Detection (No Fake Oval Fallback!)
                 _uiState.update {
                     it.copy(
-                        processingTitle = "AI Hair-Strand Segmentation & Guided Matting...",
+                        processingTitle = "AI Subject & Hair-Strand Segmentation...",
+                        processingSubtitle = "Checking person matte + optical depth plane",
                         processingProgress = 0.72f
                     )
                 }
                 val mask = aiAnalyzer.generatePortraitMask(hiResFrames[0])
+                val modeDesc = if (mask.personDetected) {
+                    "Person RGB Hair-Strand Matting"
+                } else {
+                    "Optical Focus-Sweep Object Depth"
+                }
 
+                // Phase 4: C++ 4-Frame Subject Merge + Real DFD Depth Map + RGB Guided Hair Alpha
                 _uiState.update {
                     it.copy(
-                        processingTitle = "C++ Optical Bokeh (f/${String.format("%.1f", state.portraitFStop)})...",
-                        processingProgress = 0.85f
+                        processingTitle = "C++ 8-Frame Depth & Hair Matting...",
+                        processingSubtitle = modeDesc,
+                        processingProgress = 0.80f
                     )
                 }
 
-                val portraitOut = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                NativeImageEngine.nativeProcessPortrait8Frame(
+                cleanSharpBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                depthAlphaBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+
+                val mapsOk = NativeImageEngine.nativeBuildPortrait8FrameMaps(
                     hiResFrames = hiResFrames.toTypedArray(),
                     depthFrames = depthFrames.toTypedArray(),
+                    depthDiopters = capture.depthDiopters,
+                    subjectDiopter = capture.subjectDiopter,
                     maskData = mask.confidence,
                     maskWidth = mask.width,
                     maskHeight = mask.height,
-                    outputBitmap = portraitOut,
-                    fStop = state.portraitFStop
+                    personDetected = mask.personDetected,
+                    tapFocusNormX = tapX,
+                    tapFocusNormY = tapY,
+                    outCleanSharpBitmap = cleanSharpBmp,
+                    outDepthAlphaBitmap = depthAlphaBmp
                 )
 
-                val graded = applyColorProfile(portraitOut, state.colorProfile)
-                val uri = mediaExport.saveBitmap(graded, state.outputFormat, "LUMINA_PORTRAIT_8F")
+                // Release all 8 input burst frames immediately to free RAM before optical bokeh pass
+                hiResFrames.forEach { if (!it.isRecycled) it.recycle() }
+                depthFrames.forEach { if (!it.isRecycled) it.recycle() }
+                hiResFrames = emptyList()
+                depthFrames = emptyList()
 
-                if (graded !== portraitOut) graded.recycle()
-                portraitOut.recycle()
-                finishCapture(uri, "Saved 8-Frame Pro Portrait (f/${String.format("%.1f", state.portraitFStop)})")
+                if (!mapsOk) {
+                    finishCapture(null, "Portrait depth synthesis failed")
+                    return@launch
+                }
+
+                // Phase 5: Physical 44-Tap Optical Disc Bokeh + Foreground Hair Decontamination
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Rendering Optical Bokeh (f/${String.format("%.1f", fStop)})...",
+                        processingSubtitle = "${bokehStyle.label} • Hair Edge Decontamination",
+                        processingProgress = 0.90f
+                    )
+                }
+
+                bokehOutBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val initialFocusDepth = 0.04f
+                NativeImageEngine.nativeRenderPortraitBokeh(
+                    cleanSharpBitmap = cleanSharpBmp,
+                    depthAlphaBitmap = depthAlphaBmp,
+                    outputBitmap = bokehOutBmp,
+                    fStop = fStop,
+                    focusDepth = initialFocusDepth,
+                    bokehStyle = bokehStyle.styleIndex
+                )
+
+                val graded = applyColorProfile(bokehOutBmp, state.colorProfile)
+                val exifDesc = "8-Frame Hardware Portrait ($modeDesc | ${bokehStyle.label} f/${String.format("%.1f", fStop)} | FocusSweep=${capture.usedPhysicalFocusSweep})"
+
+                val uri = mediaExport.saveBitmap(
+                    bitmap = graded,
+                    format = state.outputFormat,
+                    prefix = "LUMINA_PORTRAIT_8F",
+                    exifDescription = exifDesc
+                )
+
+                // Save companion Clean Sharp + Lossless Depth/HairAlpha maps for Gallery Post-Capture Refocus!
+                if (uri != null) {
+                    mediaExport.savePortraitSidecar(
+                        savedPhotoUri = uri,
+                        cleanSharpBitmap = cleanSharpBmp,
+                        depthAlphaBitmap = depthAlphaBmp,
+                        initialFStop = fStop,
+                        initialFocusDepth = initialFocusDepth,
+                        initialBokehStyle = bokehStyle.styleIndex
+                    )
+                }
+
+                if (graded !== bokehOutBmp) graded.recycle()
+                val label = if (mask.personDetected) "Hair-Matte Portrait" else "Optical Object Portrait"
+                finishCapture(uri, "Saved 8F $label (f/${String.format("%.1f", fStop)}) — Refocusable in Gallery!")
+            } catch (e: OutOfMemoryError) {
+                finishCapture(null, "Low memory during 8F Portrait")
             } catch (e: Exception) {
                 finishCapture(null, "Portrait Error: ${e.message}")
             } finally {
                 hiResFrames.forEach { if (!it.isRecycled) it.recycle() }
                 depthFrames.forEach { if (!it.isRecycled) it.recycle() }
+                cleanSharpBmp?.let { if (!it.isRecycled) it.recycle() }
+                depthAlphaBmp?.let { if (!it.isRecycled) it.recycle() }
+                bokehOutBmp?.let { if (!it.isRecycled) it.recycle() }
             }
         }
     }
