@@ -1,13 +1,9 @@
-# Lumina Pro Camera v17 (Parts 1–16 — Pro Audio Gain & Hardware Noise Suppressor, Dual-Camera Picture-in-Picture Vlogging & EXIF/GPS Metadata Inspector)
+# Lumina Pro Camera v20 (Part 20 — App Mode Deep Customisation Toggle & In-App Update Channel)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 16 (`v17`)
-- **Pro Audio Gain, Hardware Noise Suppressor & 120Hz Wind Filter (`AudioMeterAndMicManager.kt`, `ProCamera2Controller.kt`, `CameraScreen.kt`):**
-  - Directly inside `CINEMATIC` mode, cycle **Mic Input Gain (`-6dB` / `0dB` / `+6dB` / `+12dB`)**, toggle hardware **`NR ON` / `RAW AUD`** (`android.media.audiofx.NoiseSuppressor` + `CAMCORDER` vs `UNPROCESSED` audio routing), and engage **`WIND`** (1st-order `120Hz` high-pass rumble cutoff + `VOICE_RECOGNITION` recording pipeline).
-- **Hardware Dual-Camera Picture-in-Picture & Split-Screen Vlogging (`ProCamera2Controller.kt`, `ProGpuViewfinderView.kt`, `CameraScreen.kt`):**
-  - Uses Android 11+ `CameraManager.concurrentCameraIds` to open Front + Back cameras simultaneously into a dual-sampler OpenGL ES 3.0 shader (`uCameraTex` + `uPipTex`).
-  - Toggle **`DUAL PiP`** in the Top Tools Drawer to cycle **Top-Right Rounded PiP → Bottom-Right Rounded PiP → 50/50 Split-Screen → `OFF`**, and capture composited Dual-Cam photos directly to `DCIM/LuminaPro/LUMINA_DUALCAM_...jpg`.
-- **On-Device EXIF Metadata Inspector & Optional GPS Geo-Tagging (`MediaExportManager.kt`, `AdaptiveGalleryScreen.kt`, `AndroidManifest.xml`):**
-  - Toggle optional **`GPS TAG`** in Camera Tools (requests runtime location permission only when toggled) to write genuine latitude/longitude EXIF coordinates via `ExifInterface.setLatLong()`.
-  - Tap the **`ⓘ`** Info icon in Photo Color Studio or Video LUT Studio to inspect full exposure telemetry, lens focal length, Ultra HDR / codec status, computational pipeline notes, and unredacted GPS coordinates (`MediaStore.setRequireOriginal`) with a one-tap **Open Capture Location in Maps** launcher.
+## What's New in Part 20 (`v20`)
+- **App Mode Deep Customisation Toggle (`Part20SettingsAndUpdateOverlay.kt`, `CameraViewModel.kt`, `CameraPreferencesManager.kt`):**
+  - Toggle **App Mode Deep Customisation** ON/OFF in Settings (`⚙ SETTINGS`), and configure per-mode defaults across Photo, Night, Super-Res HDR, Portrait 8F, Cinematic Video, Timelapse, Long Exposure, and Pro modes.
+- **In-App Update Channel & Pop-Up Controls (`InAppUpdateManager.kt`, `Part20SettingsAndUpdateOverlay.kt`, `AndroidManifest.xml`):**
+  - Switch between **Stable Channel** and **Beta Channel**, configure an update feed URL, download/install APKs directly inside the app, and show an on-open update pop-up stating whether the release is a **Beta Update** or **Stable Update** with **Update**, **Later**, and **Remind in X min** (timer-only snooze).

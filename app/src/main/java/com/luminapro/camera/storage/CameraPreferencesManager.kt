@@ -78,6 +78,28 @@ class CameraPreferencesManager(context: Context) {
             putBoolean("audioWind", state.audioConfig.windHighPassEnabled)
             putBoolean("audioAgc", state.audioConfig.autoGainControlEnabled)
             putBoolean("gpsGeoTag", state.gpsGeoTagEnabled)
+            putBoolean("modeDeepCustomEnabled", state.modeCustomization.deepCustomizationEnabled)
+            putString("mcPhotoProf", state.modeCustomization.defaultPhotoProfile.name)
+            putString("mcPhotoFmt", state.modeCustomization.defaultPhotoFormat.name)
+            putString("mcPhotoBorder", state.modeCustomization.defaultPhotoBorder.name)
+            putString("mcNightProf", state.modeCustomization.defaultNightProfile.name)
+            putBoolean("mcNightUhdr", state.modeCustomization.defaultNightUltraHdr)
+            putInt("mcSrFrames", state.modeCustomization.defaultSuperResFrames)
+            putBoolean("mcSrHdr", state.modeCustomization.defaultSuperResHdr)
+            putFloat("mcPortFStop", state.modeCustomization.defaultPortraitFStop)
+            putString("mcPortBokeh", state.modeCustomization.defaultPortraitBokeh.name)
+            putString("mcCineRes", state.modeCustomization.defaultCineResolution.name)
+            putInt("mcCineFps", state.modeCustomization.defaultCineFps)
+            putString("mcCineDr", state.modeCustomization.defaultCineDynamicRange.name)
+            putInt("mcCineBit", state.modeCustomization.defaultCineBitrateMbps)
+            putString("mcTlIv", state.modeCustomization.defaultTimelapseInterval.name)
+            putString("mcLeStyle", state.modeCustomization.defaultLongExpStyle.name)
+            putString("mcLeFrames", state.modeCustomization.defaultLongExpFrames.name)
+            putString("mcShutterAngle", state.modeCustomization.defaultProShutterAngle.name)
+            putString("updateChannel", state.updateChannel.name)
+            putString("updateFeedUrl", state.updateFeedUrl)
+            putInt("remindAfterMinutes", state.remindAfterMinutes)
+            putLong("remindSnoozeUntilMs", state.remindSnoozeUntilMs)
             apply()
         }
     }
@@ -109,6 +131,7 @@ class CameraPreferencesManager(context: Context) {
             hudStyle = hudStyle,
             refreshRateMode = refreshRateMode,
             showGrid = prefs.getBoolean("showGrid", base.showGrid),
+            showHistogram = prefs.getBoolean("showHistogram", base.showHistogram),
             volumeButtonShutterEnabled = prefs.getBoolean("volumeButtonShutter", base.volumeButtonShutterEnabled),
             useMaxSensorArea = prefs.getBoolean("useMaxSensorArea", base.useMaxSensorArea),
             hdrBracketingEnabled = prefs.getBoolean("hdrBracketing", base.hdrBracketingEnabled),
@@ -141,6 +164,30 @@ class CameraPreferencesManager(context: Context) {
                 autoGainControlEnabled = prefs.getBoolean("audioAgc", false)
             ),
             gpsGeoTagEnabled = prefs.getBoolean("gpsGeoTag", false),
+            modeCustomization = ModeCustomizationSettings(
+                deepCustomizationEnabled = prefs.getBoolean("modeDeepCustomEnabled", true),
+                defaultPhotoProfile = enumOrDefault(prefs.getString("mcPhotoProf", null), base.modeCustomization.defaultPhotoProfile),
+                defaultPhotoFormat = enumOrDefault(prefs.getString("mcPhotoFmt", null), base.modeCustomization.defaultPhotoFormat),
+                defaultPhotoBorder = enumOrDefault(prefs.getString("mcPhotoBorder", null), base.modeCustomization.defaultPhotoBorder),
+                defaultNightProfile = enumOrDefault(prefs.getString("mcNightProf", null), base.modeCustomization.defaultNightProfile),
+                defaultNightUltraHdr = prefs.getBoolean("mcNightUhdr", true),
+                defaultSuperResFrames = prefs.getInt("mcSrFrames", 8).coerceIn(8, 20),
+                defaultSuperResHdr = prefs.getBoolean("mcSrHdr", true),
+                defaultPortraitFStop = prefs.getFloat("mcPortFStop", 2.0f).coerceIn(1.4f, 16f),
+                defaultPortraitBokeh = enumOrDefault(prefs.getString("mcPortBokeh", null), base.modeCustomization.defaultPortraitBokeh),
+                defaultCineResolution = enumOrDefault(prefs.getString("mcCineRes", null), base.modeCustomization.defaultCineResolution),
+                defaultCineFps = if (prefs.getInt("mcCineFps", 30) >= 60) 60 else 30,
+                defaultCineDynamicRange = enumOrDefault(prefs.getString("mcCineDr", null), base.modeCustomization.defaultCineDynamicRange),
+                defaultCineBitrateMbps = prefs.getInt("mcCineBit", 100).coerceIn(25, 200),
+                defaultTimelapseInterval = enumOrDefault(prefs.getString("mcTlIv", null), base.modeCustomization.defaultTimelapseInterval),
+                defaultLongExpStyle = enumOrDefault(prefs.getString("mcLeStyle", null), base.modeCustomization.defaultLongExpStyle),
+                defaultLongExpFrames = enumOrDefault(prefs.getString("mcLeFrames", null), base.modeCustomization.defaultLongExpFrames),
+                defaultProShutterAngle = enumOrDefault(prefs.getString("mcShutterAngle", null), base.modeCustomization.defaultProShutterAngle)
+            ),
+            updateChannel = enumOrDefault(prefs.getString("updateChannel", null), UpdateChannel.STABLE),
+            updateFeedUrl = prefs.getString("updateFeedUrl", "") ?: "",
+            remindAfterMinutes = prefs.getInt("remindAfterMinutes", 15).coerceIn(1, 1440),
+            remindSnoozeUntilMs = prefs.getLong("remindSnoozeUntilMs", 0L),
             customLutStrength = prefs.getFloat("customLutStrength", 1.0f).coerceIn(0f, 1f)
         )
     }

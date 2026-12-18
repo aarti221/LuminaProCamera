@@ -85,6 +85,7 @@ fun CameraScreen(
     onOpenGallery: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
+    var showPart20Settings by remember { mutableStateOf(false) }
     val galleryItems by viewModel.galleryItems.collectAsState()
     val activeCustomLutData by viewModel.activeCustomLutData.collectAsState()
 
@@ -217,11 +218,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -1074,6 +1071,15 @@ fun CameraScreen(
                             onClick = {
                                 viewModel.closeTopToolsDrawer()
                                 onReplayLaunch()
+                            }
+                        )
+                        PillToggle(
+                            label = "⚙ SETTINGS",
+                            active = state.modeCustomization.deepCustomizationEnabled || state.availableUpdate != null,
+                            accent = MintOptimal,
+                            onClick = {
+                                viewModel.closeTopToolsDrawer()
+                                showPart20Settings = true
                             }
                         )
                     }
@@ -1972,6 +1978,57 @@ fun CameraScreen(
                     }
                 }
             }
+        }
+
+        if (state.isDownloadingUpdate) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 156.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(GlassDark)
+                    .border(1.dp, MintOptimal, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.width(220.dp)
+                ) {
+                    Text(
+                        text = "Downloading Update ${(state.updateDownloadProgress * 100f).roundToInt()}%",
+                        color = MintOptimal,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                    LinearProgressIndicator(
+                        progress = { state.updateDownloadProgress.coerceIn(0.02f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                        color = MintOptimal,
+                        trackColor = Color.White.copy(alpha = 0.15f)
+                    )
+                }
+            }
+        }
+
+        if (showPart20Settings) {
+            Part20SettingsSheet(
+                state = state,
+                viewModel = viewModel,
+                onDismiss = { showPart20Settings = false }
+            )
+        }
+
+        val upd = state.availableUpdate
+        if (state.showUpdatePopup && upd != null && !state.isDownloadingUpdate) {
+            UpdateAvailablePopupDialog(
+                release = upd,
+                remindAfterMinutes = state.remindAfterMinutes,
+                onUpdateNow = { viewModel.startInAppUpdateNow() },
+                onUpdateLater = { viewModel.dismissUpdateLater() },
+                onRemindAfterMinutes = { viewModel.scheduleRemindMeAfterMinutes() }
+            )
         }
     }
 }

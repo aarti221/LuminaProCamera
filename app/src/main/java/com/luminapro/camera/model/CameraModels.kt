@@ -156,6 +156,51 @@ data class MediaExifDetails(
     val hasGps: Boolean get() = latitude != null && longitude != null
 }
 
+// Part 20: App Mode Deep Customisation & In-App Update Channel + Snooze Timer
+enum class UpdateChannel(val label: String, val shortTag: String, val description: String) {
+    STABLE("Stable Channel", "STABLE", "Tested production builds"),
+    BETA("Beta Channel", "BETA", "Early preview & experimental builds")
+}
+
+enum class ReleaseKind(val label: String, val badgeTag: String) {
+    STABLE("Stable Update", "STABLE"),
+    BETA("Beta Update", "BETA")
+}
+
+@Immutable
+data class AppUpdateReleaseInfo(
+    val versionName: String,
+    val versionCode: Int,
+    val releaseKind: ReleaseKind,
+    val channel: UpdateChannel,
+    val title: String,
+    val changelog: String,
+    val apkUrl: String,
+    val sizeLabel: String = ""
+)
+
+@Immutable
+data class ModeCustomizationSettings(
+    val deepCustomizationEnabled: Boolean = true,
+    val defaultPhotoProfile: ColorProfile = ColorProfile.LEICA_VIBRANT,
+    val defaultPhotoFormat: OutputFormat = OutputFormat.JPEG,
+    val defaultPhotoBorder: FilmBorderStyle = FilmBorderStyle.OFF,
+    val defaultNightProfile: NightProfile = NightProfile.HANDHELD_12F,
+    val defaultNightUltraHdr: Boolean = true,
+    val defaultSuperResFrames: Int = 8,
+    val defaultSuperResHdr: Boolean = true,
+    val defaultPortraitFStop: Float = 2.0f,
+    val defaultPortraitBokeh: BokehStyle = BokehStyle.NATURAL_OPTICAL,
+    val defaultCineResolution: VideoResolution = VideoResolution.UHD_4K,
+    val defaultCineFps: Int = 30,
+    val defaultCineDynamicRange: VideoDynamicRange = VideoDynamicRange.LOG,
+    val defaultCineBitrateMbps: Int = 100,
+    val defaultTimelapseInterval: TimelapseInterval = TimelapseInterval.ONE_SEC,
+    val defaultLongExpStyle: LongExposureStyle = LongExposureStyle.SILKY_WATER,
+    val defaultLongExpFrames: LongExposureFrames = LongExposureFrames.MED_20,
+    val defaultProShutterAngle: CinemaShutterAngle = CinemaShutterAngle.AUTO
+)
+
 @Immutable
 data class VectorscopeData(
     val bins: Int = 32,
@@ -587,6 +632,16 @@ data class CameraUiState(
     val dualCamLayout: DualCamLayout = DualCamLayout.OFF,
     val isDualCamStreamActive: Boolean = false,
     val gpsGeoTagEnabled: Boolean = false,
+    // Part 20: Mode Deep Customisation Toggle & In-App Update Channel + Snooze Timer
+    val modeCustomization: ModeCustomizationSettings = ModeCustomizationSettings(),
+    val updateChannel: UpdateChannel = UpdateChannel.STABLE,
+    val updateFeedUrl: String = "",
+    val availableUpdate: AppUpdateReleaseInfo? = null,
+    val showUpdatePopup: Boolean = false,
+    val remindAfterMinutes: Int = 15,
+    val remindSnoozeUntilMs: Long = 0L,
+    val isDownloadingUpdate: Boolean = false,
+    val updateDownloadProgress: Float = 0f,
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),

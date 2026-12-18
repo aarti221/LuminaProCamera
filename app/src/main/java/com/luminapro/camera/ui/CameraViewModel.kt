@@ -32,6 +32,7 @@ import android.media.ToneGenerator
 import com.luminapro.camera.storage.CameraPreferencesManager
 import com.luminapro.camera.storage.FilmBorderMetadata
 import com.luminapro.camera.storage.FilmBorderRenderer
+import com.luminapro.camera.storage.InAppUpdateManager
 import com.luminapro.camera.storage.MediaExportManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,6 +60,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val cubeLutManager = CubeLutManager(application)
     val audioMeterManager = AudioMeterAndMicManager(application)
     val prefsManager = CameraPreferencesManager(application)
+    val updateManager = InAppUpdateManager(application)
 
     private val _activeCustomLutData = MutableStateFlow<CubeLutData?>(null)
     val activeCustomLutData: StateFlow<CubeLutData?> = _activeCustomLutData.asStateFlow()
@@ -100,6 +102,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         refreshCustomLuts(restoreSavedSelection = true)
         refreshMicrophones()
         audioMeterManager.updateAudioConfig(_uiState.value.audioConfig)
+        checkUpdateOnAppOpen()
         cameraController.onLiveTelemetry = { telemetry ->
             _uiState.update { s ->
                 val fe = s.focusExposure
@@ -179,11 +182,62 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setMode(mode: CaptureMode) {
-        _uiState.update {
-            it.copy(
-                mode = mode,
-                showProDrawer = (mode == CaptureMode.PRO)
-            )
+        _uiState.update { s ->
+            val mc = s.modeCustomization
+            if (!mc.deepCustomizationEnabled) {
+                return@update s.copy(mode = mode, showProDrawer = (mode == CaptureMode.PRO))
+            }
+            when (mode) {
+                CaptureMode.PHOTO -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    colorProfile = mc.defaultPhotoProfile,
+                    outputFormat = mc.defaultPhotoFormat,
+                    filmBorderStyle = mc.defaultPhotoBorder
+                )
+                CaptureMode.NIGHT -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    nightProfile = mc.defaultNightProfile,
+                    ultraHdrEnabled = mc.defaultNightUltraHdr
+                )
+                CaptureMode.SUPER_RES_8K -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    superResFrameCount = mc.defaultSuperResFrames,
+                    hdrBracketingEnabled = mc.defaultSuperResHdr
+                )
+                CaptureMode.PORTRAIT_8F -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    portraitFStop = mc.defaultPortraitFStop,
+                    portraitBokehStyle = mc.defaultPortraitBokeh
+                )
+                CaptureMode.CINEMATIC_VIDEO -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    videoResolution = mc.defaultCineResolution,
+                    videoFps = mc.defaultCineFps,
+                    videoDynamicRange = mc.defaultCineDynamicRange,
+                    videoBitrateMbps = mc.defaultCineBitrateMbps
+                )
+                CaptureMode.TIMELAPSE -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    timelapseInterval = mc.defaultTimelapseInterval
+                )
+                CaptureMode.LONG_EXPOSURE -> s.copy(
+                    mode = mode,
+                    showProDrawer = false,
+                    longExposureStyle = mc.defaultLongExpStyle,
+                    longExposureFrames = mc.defaultLongExpFrames
+                )
+                CaptureMode.PRO -> s.copy(
+                    mode = mode,
+                    showProDrawer = true,
+                    cinemaShutterAngle = mc.defaultProShutterAngle
+                )
+            }
         }
         val stateNow = _uiState.value
         val logActive = (mode == CaptureMode.CINEMATIC_VIDEO && stateNow.logVideoEnabled)
@@ -1278,6 +1332,130 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }.maxByOrNull { it.time }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    // =========================================================================
+    // PART 20: APP MODE DEEP CUSTOMISATION + IN-APP UPDATE CHANNEL & SNOOZE TIMER
+    // =========================================================================
+    fun toggleModeDeepCustomization(enabled: Boolean) {
+        _uiState.update {
+            it.copy(modeCustomization = it.modeCustomization.copy(deepCustomizationEnabled = enabled))
+        }
+        persistSettingsNow()
+        showToast(if (enabled) "App Mode Deep Customisation ON" else "App Mode Deep Customisation OFF")
+    }
+
+    fun updateModeCustomization(transform: (ModeCustomizationSettings) -> ModeCustomizationSettings) {
+        _uiState.update { s ->
+            s.copy(modeCustomization = transform(s.modeCustomization))
+        }
+        persistSettingsNow()
+    }
+
+    fun setUpdateChannel(channel: UpdateChannel) {
+        _uiState.update { it.copy(updateChannel = channel) }
+        persistSettingsNow()
+        checkForUpdatesNow(forceShowPopup = false)
+    }
+
+    fun setUpdateFeedUrl(url: String) {
+        _uiState.update { it.copy(updateFeedUrl = url.trim()) }
+        persistSettingsNow()
+    }
+
+    fun setRemindAfterMinutes(minutes: Int) {
+        val clamped = minutes.coerceIn(1, 1440)
+        _uiState.update { it.copy(remindAfterMinutes = clamped) }
+        persistSettingsNow()
+    }
+
+    fun checkUpdateOnAppOpen() {
+        val st = _uiState.value
+        val now = System.currentTimeMillis()
+        if (st.remindSnoozeUntilMs > now) return
+        checkForUpdatesNow(forceShowPopup = false)
+    }
+
+    fun checkForUpdatesNow(forceShowPopup: Boolean) {
+        val st = _uiState.value
+        val curVerCode = try {
+            val pkg = getApplication<Application>().packageManager
+            val info = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                pkg.getPackageInfo(getApplication<Application>().packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pkg.getPackageInfo(getApplication<Application>().packageName, 0)
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) info.longVersionCode.toInt() else @Suppress("DEPRECATION") info.versionCode
+        } catch (_: Exception) {
+            1
+        }
+
+        viewModelScope.launch {
+            val rel = updateManager.checkForUpdate(
+                feedUrl = st.updateFeedUrl,
+                channel = st.updateChannel,
+                currentVersionCode = curVerCode
+            )
+            if (rel != null) {
+                _uiState.update {
+                    it.copy(
+                        availableUpdate = rel,
+                        showUpdatePopup = forceShowPopup || (System.currentTimeMillis() >= it.remindSnoozeUntilMs)
+                    )
+                }
+            } else if (forceShowPopup) {
+                showToast("App is up to date (${st.updateChannel.shortTag})")
+            }
+        }
+    }
+
+    fun dismissUpdateLater() {
+        _uiState.update { it.copy(showUpdatePopup = false) }
+    }
+
+    // Timer-only snooze: sets remindSnoozeUntilMs = now + remindAfterMinutes * 60_000L
+    fun scheduleRemindMeAfterMinutes() {
+        val mins = _uiState.value.remindAfterMinutes.coerceIn(1, 1440)
+        val untilMs = System.currentTimeMillis() + mins * 60_000L
+        _uiState.update {
+            it.copy(
+                remindSnoozeUntilMs = untilMs,
+                showUpdatePopup = false
+            )
+        }
+        persistSettingsNow()
+        showToast("Will remind in $mins min")
+    }
+
+    fun startInAppUpdateNow() {
+        val rel = _uiState.value.availableUpdate ?: return
+        if (_uiState.value.isDownloadingUpdate) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    showUpdatePopup = false,
+                    isDownloadingUpdate = true,
+                    updateDownloadProgress = 0.02f
+                )
+            }
+            val ok = updateManager.downloadAndInstallApk(
+                release = rel,
+                onProgress = { frac ->
+                    _uiState.update { it.copy(updateDownloadProgress = frac) }
+                },
+                onStatus = { msg -> showToast(msg) }
+            )
+            _uiState.update {
+                it.copy(
+                    isDownloadingUpdate = false,
+                    updateDownloadProgress = 0f
+                )
+            }
+            if (ok) {
+                showToast("Installer ready for ${rel.releaseKind.label} ${rel.versionName}")
+            }
         }
     }
 
