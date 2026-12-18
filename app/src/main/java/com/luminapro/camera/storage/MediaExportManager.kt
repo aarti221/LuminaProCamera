@@ -5,6 +5,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Gainmap
+import android.os.Build
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
@@ -16,6 +18,7 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.heifwriter.HeifWriter
 import com.luminapro.camera.model.GalleryMediaItem
 import com.luminapro.camera.model.OutputFormat
+import com.luminapro.camera.nativebridge.NativeImageEngine
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -35,29 +38,85 @@ class MediaExportManager(private val context: Context) {
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
+    /**
+     * Generates and attaches a genuine Android 14+ ISO 21496-1 / Ultra HDR Gainmap
+     * to the SDR Bitmap using our C++ luminance headroom generator.
+     * Returns true if a real Gainmap was attached.
+     */
+    fun attachUltraHdrGainmap(
+        sdrBitmap: Bitmap,
+        maxHdrRatio: Float = 4.0f,
+        highlightBoostScale: Float = 1.0f
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        return try {
+            val gmW = (sdrBitmap.width / 4).coerceAtLeast(64)
+            val gmH = (sdrBitmap.height / 4).coerceAtLeast(64)
+            val gmContents = Bitmap.createBitmap(gmW, gmH, Bitmap.Config.ALPHA_8)
+            val ok = NativeImageEngine.nativeGenerateUltraHdrGainmap(sdrBitmap, gmContents, highlightBoostScale)
+            if (!ok) {
+                gmContents.recycle()
+                return false
+            }
+            val gainmap = Gainmap(gmContents).apply {
+                setRatioMin(1.0f, 1.0f, 1.0f)
+                setRatioMax(maxHdrRatio, maxHdrRatio, maxHdrRatio)
+                setGamma(1.0f, 1.0f, 1.0f)
+                setEpsilonSdr(0.015625f, 0.015625f, 0.015625f)
+                setEpsilonHdr(0.015625f, 0.015625f, 0.015625f)
+                setMinDisplayRatioForHdrTransition(1.0f)
+                setDisplayRatioForFullHdr(maxHdrRatio)
+            }
+            sdrBitmap.gainmap = gainmap
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun saveBitmap(
         bitmap: Bitmap,
         format: OutputFormat,
         prefix: String = "LUMINA",
-        exifDescription: String? = null
+        exifDescription: String? = null,
+        embedUltraHdrGainmap: Boolean = false,
+        maxHdrBoostRatio: Float = 4.0f
     ): Uri? {
+        val hasGainmapAttached = if (embedUltraHdrGainmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (bitmap.hasGainmap()) true else attachUltraHdrGainmap(bitmap, maxHdrRatio = maxHdrBoostRatio)
+        } else {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && bitmap.hasGainmap()
+        }
+
+        // Ultra HDR Gainmaps are natively encoded by Android 14+ Bitmap.compress(JPEG)
+        if (hasGainmapAttached) {
+            return saveAsJpeg(bitmap, prefix, exifDescription = null, isUltraHdr = true)
+        }
+
         return when (format) {
-            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription)
-            OutputFormat.JPEG, OutputFormat.RAW_DNG -> saveAsJpeg(bitmap, prefix, exifDescription)
+            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
+            OutputFormat.JPEG, OutputFormat.RAW_DNG -> saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
         }
     }
 
-    private fun saveAsJpeg(bitmap: Bitmap, prefix: String, exifDescription: String?): Uri? {
-        val fileName = "${prefix}_${timestamp()}.jpg"
+    private fun saveAsJpeg(
+        bitmap: Bitmap,
+        prefix: String,
+        exifDescription: String?,
+        isUltraHdr: Boolean
+    ): Uri? {
+        val tag = if (isUltraHdr && !prefix.contains("UHDR")) "${prefix}_UHDR" else prefix
+        val fileName = "${tag}_${timestamp()}.jpg"
         val tempFile = File(context.cacheDir, fileName)
         return try {
             tempFile.outputStream().use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
             }
-            if (exifDescription != null) {
+            // IMPORTANT: Skip ExifInterface rewrite on Ultra HDR JPEGs so Android's MPF/XMP Gainmap APP2 segments are NEVER stripped!
+            if (!isUltraHdr && exifDescription != null) {
                 try {
                     val exif = ExifInterface(tempFile.absolutePath)
-                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumina Pro Camera v3 (HDR-MFSR)")
+                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumina Pro Camera v6")
                     exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, exifDescription)
                     exif.saveAttributes()
                 } catch (_: Exception) {
@@ -262,7 +321,7 @@ class MediaExportManager(private val context: Context) {
     }
 
     private fun sidecarKeyFromName(displayName: String): String {
-        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_\-]"), "_")
     }
 
     fun getDisplayNameForUri(uri: Uri): String? {

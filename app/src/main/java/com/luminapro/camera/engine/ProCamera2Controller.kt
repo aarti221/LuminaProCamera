@@ -56,7 +56,8 @@ data class LiveHardwareTelemetry(
     val iso: Int?,
     val exposureTimeNs: Long?,
     val aeLocked: Boolean,
-    val focusDiopter: Float? = null
+    val focusDiopter: Float? = null,
+    val isLowLightBoostActive: Boolean = false
 )
 
 data class Portrait8FrameCaptureResult(
@@ -103,6 +104,7 @@ class ProCamera2Controller(private val context: Context) {
     private var currentZoomRatio: Float = 1.0f
     private var currentUseMaxSensor: Boolean = true
     private var currentLogToneCurve: Boolean = false
+    private var currentLowLightBoostEnabled: Boolean = false
     private var currentManualParams: ProManualParams = ProManualParams()
     private var currentFlash: FlashSetting = FlashSetting.OFF
     private var isFront: Boolean = false
@@ -168,13 +170,19 @@ class ProCamera2Controller(private val context: Context) {
                     afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> FocusStatus.FAILED
                     else -> FocusStatus.IDLE
                 }
+                val llbActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    result.get(CaptureResult.CONTROL_LOW_LIGHT_BOOST_STATE) ==
+                        CameraMetadata.CONTROL_LOW_LIGHT_BOOST_STATE_ACTIVE
+                } else false
+
                 onLiveTelemetry?.invoke(
                     LiveHardwareTelemetry(
                         focusStatus = status,
                         iso = iso,
                         exposureTimeNs = expNs,
                         aeLocked = aeLocked,
-                        focusDiopter = focusDiopter
+                        focusDiopter = focusDiopter,
+                        isLowLightBoostActive = llbActive
                     )
                 )
             }
@@ -284,6 +292,12 @@ class ProCamera2Controller(private val context: Context) {
         val minFocusDiopters = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         val supportsFocusControl = minFocusDiopters > 0.2f
 
+        val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+        val supportsHwLowLightBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            aeModes.contains(CameraMetadata.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY)
+        } else false
+        val supportsUltraHdr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+
         return HardwareCapabilities(
             hardwareLevelName = levelName,
             supportsMaxSensorMode = hasDistinctMaxRes || maxMp >= 24f,
@@ -291,6 +305,8 @@ class ProCamera2Controller(private val context: Context) {
             supports10BitLog = supports10Bit,
             supportsManualExposureBracket = supportsManualSensor,
             supportsFocusDistanceControl = supportsFocusControl,
+            supportsHardwareLowLightBoost = supportsHwLowLightBoost,
+            supportsUltraHdrGainmap = supportsUltraHdr,
             minFocusDistanceDiopters = minFocusDiopters,
             maxSensorWidth = maxSize.width,
             maxSensorHeight = maxSize.height,
@@ -709,13 +725,15 @@ class ProCamera2Controller(private val context: Context) {
         zoomRatio: Float = currentZoomRatio,
         manualParams: ProManualParams = currentManualParams,
         flash: FlashSetting = currentFlash,
-        logToneCurve: Boolean = currentLogToneCurve
+        logToneCurve: Boolean = currentLogToneCurve,
+        lowLightBoostEnabled: Boolean = currentLowLightBoostEnabled
     ) {
         currentZoomRatio = zoomRatio
         currentManualParams = manualParams
         currentEvIndex = manualParams.evCompensation
         currentFlash = flash
         currentLogToneCurve = logToneCurve
+        currentLowLightBoostEnabled = lowLightBoostEnabled
 
         val builder = previewBuilder ?: return
         val session = captureSession ?: return
@@ -798,10 +816,21 @@ class ProCamera2Controller(private val context: Context) {
         }
 
         if (currentManualParams.autoExposure) {
-            val aeMode = when (currentFlash) {
-                FlashSetting.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
-                FlashSetting.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
-                FlashSetting.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+            val canUseHwLlb = currentLowLightBoostEnabled &&
+                !isVideo &&
+                currentFlash == FlashSetting.OFF &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+                aeModes.contains(CameraMetadata.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY)
+
+            val aeMode = if (canUseHwLlb && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                CameraMetadata.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY
+            } else {
+                when (currentFlash) {
+                    FlashSetting.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
+                    FlashSetting.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                    FlashSetting.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                }
             }
             builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
             val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
@@ -1100,6 +1129,164 @@ class ProCamera2Controller(private val context: Context) {
             }
         } finally {
             // Restore normal repeating preview exposure cleanly
+            currentEvIndex = savedEvIndex
+            previewBuilder?.let { pb ->
+                applyActiveControlsToBuilder(pb, isVideo = mediaRecorder != null)
+                try {
+                    session.setRepeatingRequest(pb.build(), repeatingCaptureCallback, handler)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        return results
+    }
+
+    // =========================================================================
+    // PART 5: TRUE NIGHT MODE LONG-EXPOSURE HARDWARE BURST (12 OR 16 FRAMES)
+    //   • Captures (N-2) real long-exposure night frames with extended shutter + clean ISO
+    //   • Plus 2 short Highlight-Guard frames (-2.0 EV) to stop streetlamps & neon from blowing out!
+    // =========================================================================
+    suspend fun captureNightBurstSequence(
+        frameCount: Int,
+        maxShutterMs: Long,
+        burstTempDir: File,
+        onFrameProgress: (index: Int, total: Int, roleLabel: String, iso: Int?, expNs: Long?) -> Unit
+    ): List<CapturedHdrFrame> {
+        val device = cameraDevice ?: return emptyList()
+        val session = captureSession ?: return emptyList()
+        val reader = jpegReader ?: return emptyList()
+        val chars = currentCharacteristics ?: return emptyList()
+        val handler = bgHandler ?: return emptyList()
+
+        if (!burstTempDir.exists()) burstTempDir.mkdirs()
+
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        val supportsManual = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+        val baseIso = lastMeteredIso.coerceAtLeast(100)
+        val baseExpNs = lastMeteredExposureNs.coerceAtLeast(1_000_000L)
+        val maxShutterNs = maxShutterMs * 1_000_000L
+
+        val results = mutableListOf<CapturedHdrFrame>()
+        val savedEvIndex = currentEvIndex
+
+        // Frame 0 = Night Anchor, Frame 1 & middle = Short -2EV Highlight Guards (for lamps/neon),
+        // Remaining frames = Long-Exposure Temporal Denoise Stack!
+        val guardIndices = setOf(1, frameCount / 2)
+
+        try {
+            for (i in 0 until frameCount) {
+                val isGuard = guardIndices.contains(i)
+                val roleLabel = when {
+                    i == 0 -> "Night Anchor (Long Exp)"
+                    isGuard -> "Lamp/Neon Highlight Guard (-2 EV)"
+                    else -> "Low-Noise Night Stack #${i + 1}"
+                }
+
+                val outFile = File(burstTempDir, String.format("night_frame_%02d.jpg", i))
+                val dimsDeferred = CompletableDeferred<Pair<Int, Int>?>()
+                val resDeferred = CompletableDeferred<TotalCaptureResult?>()
+
+                reader.setOnImageAvailableListener({ r ->
+                    val img = r.acquireLatestImage()
+                    if (img != null) {
+                        try {
+                            val buf = img.planes[0].buffer
+                            val bytes = ByteArray(buf.remaining())
+                            buf.get(bytes)
+                            outFile.writeBytes(bytes)
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            dimsDeferred.complete(bounds.outWidth to bounds.outHeight)
+                        } catch (_: Exception) {
+                            dimsDeferred.complete(null)
+                        } finally {
+                            img.close()
+                        }
+                    }
+                }, handler)
+
+                val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(reader.surface)
+                    applyActiveControlsToBuilder(this, isVideo = false)
+                    // Disable in-ISP smearing so our 16-frame C++ temporal stack preserves true texture & stars!
+                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                    set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+
+                    if (supportsManual && isoRange != null && expRange != null) {
+                        val totalMetered = baseIso.toDouble() * baseExpNs.toDouble()
+                        val targetIso: Int
+                        val targetExpNs: Long
+
+                        if (isGuard) {
+                            // 1/4 exposure (-2.0 EV) to protect streetlamps, storefronts & glowing signs
+                            targetIso = (baseIso * 0.5).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+                            targetExpNs = ((totalMetered * 0.25) / targetIso.toDouble()).toLong()
+                                .coerceIn(expRange.lower, expRange.upper)
+                        } else {
+                            // Extend shutter toward maxShutterNs (e.g. 125ms handheld / 450ms tripod)
+                            // so we gather real photons with lower ISO noise!
+                            val nightTargetTotal = totalMetered * 1.35
+                            val desiredExp = minOf(maxShutterNs, expRange.upper)
+                            targetExpNs = max(baseExpNs, desiredExp).coerceIn(expRange.lower, expRange.upper)
+                            targetIso = (nightTargetTotal / targetExpNs.toDouble()).roundToInt()
+                                .coerceIn(isoRange.lower, minOf(isoRange.upper, 3200))
+                        }
+
+                        set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.CONTROL_AE_LOCK, false)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExpNs)
+                    } else if (isGuard) {
+                        val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
+                        val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.takeIf { it > 0f } ?: (1f / 3f)
+                        val guardEv = (savedEvIndex - (2.0f / evStep).roundToInt()).coerceIn(evRange.lower, evRange.upper)
+                        set(CaptureRequest.CONTROL_AE_LOCK, false)
+                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, guardEv)
+                    }
+                }
+
+                session.capture(
+                    builder.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            resDeferred.complete(result)
+                        }
+                    },
+                    handler
+                )
+
+                val dims = withTimeoutOrNull(4500L) { dimsDeferred.await() } ?: continue
+                val res = withTimeoutOrNull(1500L) { resDeferred.await() }
+                val actualIso = res?.get(CaptureResult.SENSOR_SENSITIVITY)
+                val actualExp = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+
+                results.add(
+                    CapturedHdrFrame(
+                        file = outFile,
+                        rawWidth = dims.first,
+                        rawHeight = dims.second,
+                        sensorOrientation = sensorOrientation,
+                        isMirrored = isFront,
+                        targetEvOffset = if (isGuard) -2.0f else 0.0f,
+                        actualIso = actualIso,
+                        actualExposureNs = actualExp,
+                        roleLabel = roleLabel
+                    )
+                )
+
+                onFrameProgress(results.size, frameCount, roleLabel, actualIso, actualExp)
+            }
+        } finally {
             currentEvIndex = savedEvIndex
             previewBuilder?.let { pb ->
                 applyActiveControlsToBuilder(pb, isVideo = mediaRecorder != null)

@@ -91,6 +91,7 @@ uniform int uZebras;
 uniform float uZebraThreshold;
 uniform float uTimeSec;
 uniform vec2 uTexelSize;
+uniform float uNightBoost;
 
 in vec2 vTexCoord;
 in vec2 vScreenUv;
@@ -148,6 +149,13 @@ vec3 applyLeicaAppleLut(vec3 rgb, int preset, vec2 screenUv) {
 void main() {
     vec3 rawRgb = texture(uCameraTex, vTexCoord).rgb;
     vec3 color = rawRgb;
+
+    // 0. GPU Low-Light Viewfinder Boost (for Night Mode framing on devices without hardware ISP LLB)
+    if (uNightBoost > 0.01) {
+        float l = calcLuma(color);
+        float lift = 1.0 + uNightBoost * 1.95 * pow(clamp(1.0 - l, 0.0, 1.0), 2.1);
+        color = clamp(color * lift, 0.0, 1.0);
+    }
 
     // 1. Optional Log-to-Rec.709 Monitoring Assist (display-only while recording flat Log)
     if (uLogAssist == 1) {
@@ -224,12 +232,17 @@ uniform int uZebras;
 uniform float uZebraThreshold;
 uniform float uTimeSec;
 uniform vec2 uTexelSize;
+uniform float uNightBoost;
 varying vec2 vTexCoord;
 varying vec2 vScreenUv;
 float calcLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 void main() {
     vec3 rawRgb = texture2D(uCameraTex, vTexCoord).rgb;
     vec3 color = rawRgb;
+    if (uNightBoost > 0.01) {
+        float l = calcLuma(color);
+        color = clamp(color * (1.0 + uNightBoost * 1.8 * (1.0 - l)), 0.0, 1.0);
+    }
     if (uLogAssist == 1) {
         vec3 x = clamp((color - 0.06) / 0.89, 0.0, 1.0);
         color = mix(x, x * x * (3.0 - 2.0 * x), 0.72);
@@ -303,6 +316,7 @@ void main() {
     private var uZebraThreshLoc = -1
     private var uTimeSecLoc = -1
     private var uTexelSizeLoc = -1
+    private var uNightBoostLoc = -1
 
     private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
@@ -366,6 +380,7 @@ void main() {
             uZebraThreshLoc = GLES30.glGetUniformLocation(program, "uZebraThreshold")
             uTimeSecLoc = GLES30.glGetUniformLocation(program, "uTimeSec")
             uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
+            uNightBoostLoc = GLES30.glGetUniformLocation(program, "uNightBoost")
         }
 
         val texIds = IntArray(1)
@@ -431,7 +446,8 @@ void main() {
             zebraThresh = cfg.zebraThreshold,
             timeSec = elapsedSec,
             texelW = 1f / viewWidth.toFloat(),
-            texelH = 1f / viewHeight.toFloat()
+            texelH = 1f / viewHeight.toFloat(),
+            nightBoost = cfg.nightPreviewBoost
         )
 
         // 2. Throttled (~5 Hz) Zero-Stall 160x120 Offscreen FBO Readback -> Live RGB Histogram + AI Frame
@@ -458,7 +474,8 @@ void main() {
             zebraThresh = cfg.zebraThreshold,
             timeSec = 0f,
             texelW = 1f / FBO_W.toFloat(),
-            texelH = 1f / FBO_H.toFloat()
+            texelH = 1f / FBO_H.toFloat(),
+            nightBoost = cfg.nightPreviewBoost
         )
 
         readbackBytes.rewind()
@@ -543,7 +560,8 @@ void main() {
         zebraThresh: Float,
         timeSec: Float,
         texelW: Float,
-        texelH: Float
+        texelH: Float,
+        nightBoost: Float = 0f
     ) {
         GLES30.glUseProgram(program)
 
@@ -562,6 +580,7 @@ void main() {
         if (uZebraThreshLoc >= 0) GLES30.glUniform1f(uZebraThreshLoc, zebraThresh)
         if (uTimeSecLoc >= 0) GLES30.glUniform1f(uTimeSecLoc, timeSec)
         if (uTexelSizeLoc >= 0) GLES30.glUniform2f(uTexelSizeLoc, texelW, texelH)
+        if (uNightBoostLoc >= 0) GLES30.glUniform1f(uNightBoostLoc, nightBoost)
 
         quadVertices.position(0)
         GLES30.glEnableVertexAttribArray(aPositionLoc)

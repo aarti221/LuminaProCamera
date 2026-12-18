@@ -1,6 +1,9 @@
 package com.luminapro.camera.ui
 
+import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,6 +35,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -153,7 +157,9 @@ private fun GalleryThumbnailTile(
                 modifier = Modifier.fillMaxSize()
             )
         }
-        if (isRefocusable || item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
+        val isUhdr = item.displayName.contains("UHDR")
+        val isNight = item.displayName.contains("NIGHT")
+        if (isRefocusable || isUhdr || isNight || item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -164,13 +170,16 @@ private fun GalleryThumbnailTile(
             ) {
                 val badge = when {
                     isRefocusable -> "f/ PORTRAIT"
+                    isUhdr && isNight -> "NIGHT UHDR"
+                    isUhdr -> "ULTRA HDR"
+                    isNight -> "NIGHT"
                     item.displayName.contains("HDR") -> "HDR SR"
                     item.displayName.contains("8K") -> "8K SR"
                     else -> "8F PORTRAIT"
                 }
                 Text(
                     text = badge,
-                    color = if (isRefocusable) MintOptimal else AppleGold,
+                    color = if (isRefocusable || isUhdr) MintOptimal else AppleGold,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -188,7 +197,26 @@ private fun ColorGradingEditorScreen(
     onClose: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var originalBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+    var isUltraHdrSource by remember(item.uri) { mutableStateOf(false) }
+
+    // Dynamically enable Window COLOR_MODE_HDR on Android 14+ when displaying an Ultra HDR photo!
+    DisposableEffect(isUltraHdrSource) {
+        val activity = context as? Activity
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && activity != null) {
+            activity.window.colorMode = if (isUltraHdrSource) {
+                ActivityInfo.COLOR_MODE_HDR
+            } else {
+                ActivityInfo.COLOR_MODE_DEFAULT
+            }
+        }
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && activity != null) {
+                activity.window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+            }
+        }
+    }
     var portraitSidecar by remember(item.uri) { mutableStateOf<PortraitSidecarData?>(null) }
     var gradedBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var params by remember { mutableStateOf(ColorGradeParams()) }
@@ -221,6 +249,8 @@ private fun ColorGradingEditorScreen(
                 viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 1600)
             }
             originalBitmap = decoded
+            isUltraHdrSource = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                (decoded?.hasGainmap() == true)
         }
     }
 
@@ -261,6 +291,9 @@ private fun ColorGradingEditorScreen(
                 vignette = params.vignette,
                 lutPreset = params.profile.lutIndex
             )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && baseSrc.hasGainmap()) {
+                dst.gainmap = baseSrc.gainmap
+            }
             if (bokehStage !== baseSrc) bokehStage.recycle()
             dst
         }
@@ -464,7 +497,7 @@ private fun ColorGradingEditorScreen(
                         showDepthMapPreview -> "DEPTH (G) & HAIR MATTE (R)"
                         showOriginal -> "ORIGINAL SHARP"
                         portraitSidecar != null -> "f/${String.format("%.1f", portraitFStop)} • ${portraitBokehStyle.label} • Tap to Refocus"
-                        else -> "${params.profile.label} • ${String.format("%.1fx", zoomScale)}"
+                        else -> "${if (isUltraHdrSource) "ULTRA HDR • " else ""}${params.profile.label} • ${String.format("%.1fx", zoomScale)}"
                     }
                     Text(
                         text = label,

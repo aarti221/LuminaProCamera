@@ -80,7 +80,10 @@ fun CameraScreen(
         state.focusPeakingEnabled,
         state.peakingColor,
         state.zebrasEnabled,
-        state.showHistogram
+        state.showHistogram,
+        state.lowLightBoostEnabled,
+        fe.isLowLightBoostActive,
+        fe.liveIso
     ) {
         state.toGpuPreviewConfig()
     }
@@ -457,6 +460,16 @@ fun CameraScreen(
                     }
                 }
 
+                if (state.mode == CaptureMode.NIGHT || fe.isLowLightBoostActive) {
+                    val hwLlb = fe.isLowLightBoostActive
+                    PillToggle(
+                        label = if (hwLlb) "☾ HW NIGHT BOOST" else if (state.lowLightBoostEnabled) "☾ GPU NIGHT BOOST" else "☾ BOOST OFF",
+                        active = state.lowLightBoostEnabled || hwLlb,
+                        accent = AppleGold,
+                        onClick = { viewModel.toggleLowLightBoost() }
+                    )
+                }
+
                 PillToggle(
                     label = state.colorProfile.label,
                     active = state.liveLutPreviewEnabled && state.colorProfile != ColorProfile.APPLE_NATURAL,
@@ -636,6 +649,46 @@ fun CameraScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             when (state.mode) {
+                CaptureMode.NIGHT -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val llbStatus = when {
+                            fe.isLowLightBoostActive -> "HARDWARE LOW-LIGHT BOOST ACTIVE"
+                            state.lowLightBoostEnabled -> "NIGHT TEMPORAL STACK • HOLD STEADY"
+                            else -> "LOW-LIGHT BOOST OFF"
+                        }
+                        Text(
+                            text = llbStatus,
+                            color = AppleGold.copy(alpha = 0.92f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            NightProfile.entries.forEach { prof ->
+                                PillToggle(
+                                    label = prof.label,
+                                    active = state.nightProfile == prof,
+                                    accent = AppleGold,
+                                    onClick = { viewModel.setNightProfile(prof) }
+                                )
+                            }
+                            if (state.capabilities.supportsUltraHdrGainmap) {
+                                PillToggle(
+                                    label = if (state.ultraHdrEnabled) "ULTRA HDR" else "SDR",
+                                    active = state.ultraHdrEnabled,
+                                    accent = MintOptimal,
+                                    onClick = { viewModel.toggleUltraHdr() }
+                                )
+                            }
+                        }
+                    }
+                }
                 CaptureMode.SUPER_RES_8K -> {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -658,11 +711,19 @@ fun CameraScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             PillToggle(
-                                label = if (state.hdrBracketingEnabled) "HDR ±2EV ON" else "HDR OFF",
+                                label = if (state.hdrBracketingEnabled) "HDR ±2EV" else "HDR OFF",
                                 active = state.hdrBracketingEnabled,
                                 accent = MintOptimal,
                                 onClick = { viewModel.toggleHdrBracketing() }
                             )
+                            if (state.capabilities.supportsUltraHdrGainmap && state.hdrBracketingEnabled) {
+                                PillToggle(
+                                    label = if (state.ultraHdrEnabled) "ULTRA HDR" else "SDR",
+                                    active = state.ultraHdrEnabled,
+                                    accent = AppleGold,
+                                    onClick = { viewModel.toggleUltraHdr() }
+                                )
+                            }
                             listOf(8, 12, 20).forEach { count ->
                                 PillToggle(
                                     label = "${count}F",
@@ -846,7 +907,11 @@ fun CameraScreen(
                         .clip(CircleShape)
                         .border(
                             width = 4.dp,
-                            color = if (isVideo || state.mode == CaptureMode.SUPER_RES_8K) LeicaRed else Color.White,
+                            color = when {
+                                isVideo || state.mode == CaptureMode.SUPER_RES_8K -> LeicaRed
+                                state.mode == CaptureMode.NIGHT -> AppleGold
+                                else -> Color.White
+                            },
                             shape = CircleShape
                         )
                         .padding(6.dp)

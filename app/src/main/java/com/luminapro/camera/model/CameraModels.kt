@@ -5,10 +5,17 @@ import android.net.Uri
 
 enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
+    NIGHT("NIGHT"),
     SUPER_RES_8K("SUPER-RES HDR"),
     PORTRAIT_8F("PORTRAIT 8F"),
     CINEMATIC_VIDEO("CINEMATIC"),
     PRO("PRO")
+}
+
+enum class NightProfile(val label: String, val frameCount: Int, val maxShutterMs: Long) {
+    HANDHELD_12F("12F Handheld", 12, 125L),
+    DEEP_NIGHT_16F("16F Deep Night", 16, 166L),
+    TRIPOD_ASTRO("16F Tripod", 16, 450L)
 }
 
 enum class OutputFormat(val label: String) {
@@ -80,7 +87,8 @@ data class GpuPreviewConfig(
     val zebrasEnabled: Boolean = false,
     val zebraThreshold: Float = 0.94f,
     val histogramEnabled: Boolean = true,
-    val liveLutEnabled: Boolean = true
+    val liveLutEnabled: Boolean = true,
+    val nightPreviewBoost: Float = 0f // 0.0 = off, >0.0 = GPU low-light viewfinder lift
 )
 
 data class FocusExposureState(
@@ -97,6 +105,7 @@ data class FocusExposureState(
     val liveIso: Int? = null,
     val liveExposureNs: Long? = null,
     val liveFocusDiopter: Float? = null,
+    val isLowLightBoostActive: Boolean = false,
     val interactionId: Long = 0L
 ) {
     val evStops: Float
@@ -161,6 +170,8 @@ data class HardwareCapabilities(
     val supports10BitLog: Boolean = false,
     val supportsManualExposureBracket: Boolean = false,
     val supportsFocusDistanceControl: Boolean = false,
+    val supportsHardwareLowLightBoost: Boolean = false,
+    val supportsUltraHdrGainmap: Boolean = false,
     val minFocusDistanceDiopters: Float = 0f,
     val maxSensorWidth: Int = 4032,
     val maxSensorHeight: Int = 3024,
@@ -185,6 +196,9 @@ data class CameraUiState(
     val zoomRatio: Float = 1.0f,
     val superResFrameCount: Int = 8,
     val hdrBracketingEnabled: Boolean = true,
+    val ultraHdrEnabled: Boolean = true,
+    val nightProfile: NightProfile = NightProfile.HANDHELD_12F,
+    val lowLightBoostEnabled: Boolean = true,
     val portraitFStop: Float = 2.0f,
     val portraitBokehStyle: BokehStyle = BokehStyle.NATURAL_OPTICAL,
     val videoBitrateMbps: Int = 100,
@@ -214,13 +228,24 @@ data class CameraUiState(
     val lastSavedUri: Uri? = null,
     val capabilities: HardwareCapabilities = HardwareCapabilities()
 ) {
-    fun toGpuPreviewConfig(): GpuPreviewConfig = GpuPreviewConfig(
-        lutPreset = if (liveLutPreviewEnabled) colorProfile.lutIndex else 0,
-        logToRec709Assist = (mode == CaptureMode.CINEMATIC_VIDEO && logVideoEnabled && logToRec709Assist),
-        focusPeakingEnabled = focusPeakingEnabled,
-        peakingColor = peakingColor,
-        zebrasEnabled = zebrasEnabled,
-        histogramEnabled = showHistogram,
-        liveLutEnabled = liveLutPreviewEnabled
-    )
+    fun toGpuPreviewConfig(): GpuPreviewConfig {
+        // Engage GPU Low-Light Boost shadow lift in NIGHT mode when hardware ISP LLB isn't active
+        val gpuBoost = if (mode == CaptureMode.NIGHT && lowLightBoostEnabled && !focusExposure.isLowLightBoostActive) {
+            0.65f
+        } else if (lowLightBoostEnabled && !focusExposure.isLowLightBoostActive && (focusExposure.liveIso ?: 0) >= 1600) {
+            0.35f
+        } else {
+            0f
+        }
+        return GpuPreviewConfig(
+            lutPreset = if (liveLutPreviewEnabled) colorProfile.lutIndex else 0,
+            logToRec709Assist = (mode == CaptureMode.CINEMATIC_VIDEO && logVideoEnabled && logToRec709Assist),
+            focusPeakingEnabled = focusPeakingEnabled,
+            peakingColor = peakingColor,
+            zebrasEnabled = zebrasEnabled,
+            histogramEnabled = showHistogram,
+            liveLutEnabled = liveLutPreviewEnabled,
+            nightPreviewBoost = gpuBoost
+        )
+    }
 }

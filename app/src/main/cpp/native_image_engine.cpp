@@ -592,6 +592,48 @@ void computeLocalFocusEnergyMap(
 }
 
 
+// =============================================================================
+// PART 5: STREAMING MULTI-FRAME NIGHT MODE ACCUMULATOR (LINEAR-LIGHT TEMPORAL DENOISE)
+// Averages 12-16 handheld long-exposure frames in linear light to crush ISO grain
+// by ~3.5x-4x while rescuing streetlamp/neon highlights from short -2EV frames!
+// =============================================================================
+struct NightStackSession {
+    int outW = 0;
+    int outH = 0;
+    bool hasReference = false;
+    int accumulatedFrames = 0;
+
+    // Linear-light RGB weighted accumulation (float32 for deep shadow precision!)
+    std::vector<float> sumLinR;
+    std::vector<float> sumLinG;
+    std::vector<float> sumLinB;
+    std::vector<float> sumWeight;
+
+    // Reference anchor for temporal bilateral anti-ghosting
+    std::vector<uint8_t> refR;
+    std::vector<uint8_t> refG;
+    std::vector<uint8_t> refB;
+
+    bool init(int w, int h) {
+        outW = w;
+        outH = h;
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        try {
+            sumLinR.assign(n, 0.0f);
+            sumLinG.assign(n, 0.0f);
+            sumLinB.assign(n, 0.0f);
+            sumWeight.assign(n, 0.0f);
+            refR.assign(n, 0);
+            refG.assign(n, 0);
+            refB.assign(n, 0);
+            return true;
+        } catch (const std::bad_alloc&) {
+            LOGE("NightStackSession alloc failed for %dx%d", w, h);
+            return false;
+        }
+    }
+};
+
 } // namespace
 
 extern "C" {
@@ -1840,5 +1882,369 @@ Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeApplyColorGrade(
     AndroidBitmap_unlockPixels(env, dstBitmap);
     return JNI_TRUE;
 }
+
+
+// =============================================================================
+// PART 5: TRUE NIGHT MODE (12-16 FRAME TEMPORAL NOISE REDUCTION + CHROMA DENOISE)
+// =============================================================================
+JNIEXPORT jlong JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeCreateNightSession(
+        JNIEnv* /* env */,
+        jobject /* thiz */,
+        jint outWidth,
+        jint outHeight) {
+    if (outWidth <= 0 || outHeight <= 0) return 0L;
+    auto* session = new (std::nothrow) NightStackSession();
+    if (!session) return 0L;
+    if (!session->init(outWidth, outHeight)) {
+        delete session;
+        return 0L;
+    }
+    LOGI("Created NightStackSession: %dx%d", outWidth, outHeight);
+    return reinterpret_cast<jlong>(session);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeAccumulateNightFrame(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong sessionHandle,
+        jobject frameBitmap,
+        jfloat shiftX,
+        jfloat shiftY,
+        jfloat exposureRatio,
+        jboolean isReference) {
+
+    auto* s = reinterpret_cast<NightStackSession*>(sessionHandle);
+    if (!s) return JNI_FALSE;
+
+    AndroidBitmapInfo srcInfo{};
+    if (AndroidBitmap_getInfo(env, frameBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    void* srcRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, frameBitmap, &srcRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+
+    const auto* srcPx = static_cast<const uint32_t*>(srcRaw);
+    const int srcW = static_cast<int>(srcInfo.width);
+    const int srcH = static_cast<int>(srcInfo.height);
+    const int outW = s->outW;
+    const int outH = s->outH;
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(outW);
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(outH);
+    const bool isRef = (isReference == JNI_TRUE);
+    const float safeRatio = clampf(exposureRatio, 0.10f, 6.0f);
+    const GammaLuts& luts = getGammaLuts();
+
+    if (isRef) {
+        parallelForRows(outH, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                float sy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
+                size_t row = static_cast<size_t>(y) * outW;
+                for (int x = 0; x < outW; ++x) {
+                    float sx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+                    float r, g, b;
+                    sampleBilinearRgba(srcPx, srcW, srcH, sx, sy, r, g, b);
+                    size_t idx = row + x;
+                    s->refR[idx] = toByte(r);
+                    s->refG[idx] = toByte(g);
+                    s->refB[idx] = toByte(b);
+                }
+            }
+        });
+        s->hasReference = true;
+    }
+
+    const bool isHighlightGuard = (safeRatio < 0.70f);
+
+    parallelForRows(outH, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            float sy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f + shiftY;
+            size_t row = static_cast<size_t>(y) * outW;
+            for (int x = 0; x < outW; ++x) {
+                float sx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f + shiftX;
+                float r, g, b;
+                sampleBilinearRgba(srcPx, srcW, srcH, sx, sy, r, g, b);
+
+                size_t idx = row + x;
+                uint8_t br = toByte(r);
+                uint8_t bg = toByte(g);
+                uint8_t bb = toByte(b);
+
+                float linR = luts.srgbToLin[br];
+                float linG = luts.srgbToLin[bg];
+                float linB = luts.srgbToLin[bb];
+                float curMax = std::max(r, std::max(g, b));
+
+                if (isHighlightGuard) {
+                    // Short -2EV Highlight-Guard frame: ONLY rescues blown streetlamps/neon signs
+                    // so it never adds dark shadow noise!
+                    if (s->hasReference) {
+                        uint8_t rr = s->refR[idx];
+                        uint8_t rg = s->refG[idx];
+                        uint8_t rb = s->refB[idx];
+                        float refMax = static_cast<float>(std::max(rr, std::max(rg, rb)));
+                        if (refMax > 215.0f && curMax < 245.0f) {
+                            float blendMask = clampf((refMax - 215.0f) / 38.0f, 0.0f, 1.0f);
+                            // Pull true unclipped neon/lamp color back into linear headroom
+                            float w = blendMask * 5.5f;
+                            s->sumLinR[idx] += linR * w;
+                            s->sumLinG[idx] += linG * w;
+                            s->sumLinB[idx] += linB * w;
+                            s->sumWeight[idx] += w;
+                        }
+                    }
+                    continue;
+                }
+
+                // Normal long-exposure night frame: aggressive shadow temporal averaging + motion anti-ghosting
+                float wTemporal = 1.0f;
+                if (s->hasReference && !isRef) {
+                    uint8_t rr = s->refR[idx];
+                    uint8_t rg = s->refG[idx];
+                    uint8_t rb = s->refB[idx];
+                    float refLuma = 0.299f * rr + 0.587f * rg + 0.114f * rb;
+                    float diff = (std::fabs(r - rr) + std::fabs(g - rg) + std::fabs(b - rb)) * 0.333333f;
+
+                    // Wider sigma in dark shadows (crushes high-ISO grain), tighter in bright areas (stops ghosting!)
+                    float sigma = (refLuma < 45.0f) ? 32.0f : 18.0f;
+                    wTemporal = std::exp(-(diff * diff) / (2.0f * sigma * sigma));
+                    // Reject blown highlights slightly so highlight-guard frames win cleanly
+                    if (curMax > 246.0f) wTemporal *= 0.35f;
+                } else if (isRef) {
+                    wTemporal = (curMax > 246.0f) ? 0.45f : 1.15f;
+                }
+
+                s->sumLinR[idx] += linR * wTemporal;
+                s->sumLinG[idx] += linG * wTemporal;
+                s->sumLinB[idx] += linB * wTemporal;
+                s->sumWeight[idx] += wTemporal;
+            }
+        }
+    });
+
+    s->accumulatedFrames++;
+    AndroidBitmap_unlockPixels(env, frameBitmap);
+    LOGI("NightStack accumulated #%d (ratio=%.2f, guard=%d)", s->accumulatedFrames, safeRatio, isHighlightGuard ? 1 : 0);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeFinalizeNightSession(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong sessionHandle,
+        jobject outputBitmap,
+        jfloat shadowLift,
+        jfloat chromaDenoiseStrength) {
+
+    auto* s = reinterpret_cast<NightStackSession*>(sessionHandle);
+    if (!s || s->accumulatedFrames <= 0) return JNI_FALSE;
+
+    AndroidBitmapInfo outInfo{};
+    if (AndroidBitmap_getInfo(env, outputBitmap, &outInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (static_cast<int>(outInfo.width) != s->outW || static_cast<int>(outInfo.height) != s->outH) return JNI_FALSE;
+
+    void* outRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, outputBitmap, &outRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    auto* outPx = static_cast<uint32_t*>(outRaw);
+
+    const int w = s->outW;
+    const int h = s->outH;
+    const int n = w * h;
+    const float liftAmt = clampf(shadowLift, 0.0f, 1.0f);
+    const float chromaAmt = clampf(chromaDenoiseStrength, 0.0f, 1.0f);
+
+    // Step 1: Resolve linear average -> Adaptive Night Tone Mapping (lifts shadows, protects pitch-black sky & highlights)
+    std::vector<float> yCh(n), cbCh(n), crCh(n);
+
+    parallelForRows(h, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            int row = y * w;
+            for (int x = 0; x < w; ++x) {
+                int i = row + x;
+                float invW = 1.0f / std::max(1e-4f, s->sumWeight[i]);
+                float lr = clampf(s->sumLinR[i] * invW, 0.0f, 2.0f);
+                float lg = clampf(s->sumLinG[i] * invW, 0.0f, 2.0f);
+                float lb = clampf(s->sumLinB[i] * invW, 0.0f, 2.0f);
+
+                // Linear-light night shadow lift with smooth highlight shoulder (Reinhard-like roll-off)
+                float linLuma = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+                // Keep ultra-dark black floor (night sky) clean while lifting dim buildings/streets!
+                float skyGate = clampf((linLuma - 0.0025f) / 0.015f, 0.25f, 1.0f);
+                float gain = 1.0f + liftAmt * 1.45f * skyGate * std::pow(clampf(1.0f - linLuma, 0.0f, 1.0f), 2.4f);
+
+                // Soft highlight compression prevents harsh white clipping around streetlamps
+                auto compress = [&](float c) -> float {
+                    float lifted = c * gain;
+                    float mapped = lifted / (1.0f + lifted * 0.16f);
+                    return std::pow(clampf(mapped, 0.0f, 1.0f), 1.0f / 2.2f) * 255.0f;
+                };
+
+                float sr = compress(lr);
+                float sg = compress(lg);
+                float sb = compress(lb);
+
+                // Convert to YCbCr so we can nuke purple/green night chroma blotches while keeping edges sharp!
+                yCh[i]  =  0.299f * sr + 0.587f * sg + 0.114f * sb;
+                cbCh[i] = -0.168736f * sr - 0.331264f * sg + 0.5f * sb;
+                crCh[i] =  0.5f * sr - 0.418688f * sg - 0.081312f * sb;
+            }
+        }
+    });
+
+    // Step 2: Spatial Chroma Denoising (smooths Cb/Cr color noise aggressively in dark shadows, never blurs Y sharpness!)
+    std::vector<float> smoothCb, smoothCr;
+    int chromaRadius = std::max(2, std::min(6, w / 420));
+    boxBlurFloat(cbCh, smoothCb, w, h, chromaRadius);
+    boxBlurFloat(crCh, smoothCr, w, h, chromaRadius);
+
+    // Step 3: Noise-Gated Y Micro-Detail Sharpening + Shadow Chroma Blend -> Final Night Photo
+    parallelForRows(h, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            int ym = std::max(0, y - 1);
+            int yp = std::min(h - 1, y + 1);
+            int row = y * w;
+            for (int x = 0; x < w; ++x) {
+                int xm = std::max(0, x - 1);
+                int xp = std::min(w - 1, x + 1);
+                int i = row + x;
+
+                float yc = yCh[i];
+                float yBlur = (
+                    yCh[ym * w + xm] + 2.0f * yCh[ym * w + x] + yCh[ym * w + xp] +
+                    2.0f * yCh[row + xm] + 4.0f * yc + 2.0f * yCh[row + xp] +
+                    yCh[yp * w + xm] + 2.0f * yCh[yp * w + x] + yCh[yp * w + xp]
+                ) * (1.0f / 16.0f);
+                float detail = yc - yBlur;
+                // Strong noise gate in dark skies, crisp local detail on lit architecture/streets
+                float gate = clampf((yc - 18.0f) / 40.0f, 0.0f, 1.0f);
+                if (std::fabs(detail) < 2.2f) detail *= 0.25f;
+                float finalY = clampf(yc + detail * (0.65f * gate), 0.0f, 255.0f);
+
+                // Stronger chroma denoise in shadows, preserve crisp saturated neon signs in highlights
+                float darkWeight = clampf(1.0f - (yc / 150.0f), 0.25f, 1.0f) * chromaAmt;
+                float finalCb = cbCh[i] * (1.0f - darkWeight) + smoothCb[i] * darkWeight;
+                float finalCr = crCh[i] * (1.0f - darkWeight) + smoothCr[i] * darkWeight;
+
+                // Subtle shadow desaturation prevents purple/green cast in near-black skies
+                float satKeep = clampf((yc - 6.0f) / 26.0f, 0.35f, 1.08f);
+                finalCb *= satKeep;
+                finalCr *= satKeep;
+
+                float r = finalY + 1.402f * finalCr;
+                float g = finalY - 0.344136f * finalCb - 0.714136f * finalCr;
+                float b = finalY + 1.772f * finalCb;
+
+                outPx[i] = (0xFFu << 24) |
+                           (static_cast<uint32_t>(toByte(b)) << 16) |
+                           (static_cast<uint32_t>(toByte(g)) << 8) |
+                           static_cast<uint32_t>(toByte(r));
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, outputBitmap);
+    LOGI("Finalized NightStackSession (%dx%d) from %d frames", w, h, s->accumulatedFrames);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeDestroyNightSession(
+        JNIEnv* /* env */,
+        jobject /* thiz */,
+        jlong sessionHandle) {
+    auto* s = reinterpret_cast<NightStackSession*>(sessionHandle);
+    delete s;
+}
+
+// =============================================================================
+// PART 5: ULTRA HDR GAINMAP GENERATOR (1/4-RES SMOOTH LINEAR HEADROOM MAP)
+// Produces a clean, halo-free luminance gainmap so skies, lamps, neon & specular
+// reflections genuinely glow on Android 14+ HDR OLED screens!
+// =============================================================================
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeGenerateUltraHdrGainmap(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jobject sdrBitmap,
+        jobject outGainmapBitmap,
+        jfloat highlightBoostScale) {
+
+    AndroidBitmapInfo srcInfo{}, gmInfo{};
+    if (AndroidBitmap_getInfo(env, sdrBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, outGainmapBitmap, &gmInfo) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return JNI_FALSE;
+    }
+
+    void* srcRaw = nullptr;
+    void* gmRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, sdrBitmap, &srcRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, outGainmapBitmap, &gmRaw) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        AndroidBitmap_unlockPixels(env, sdrBitmap);
+        return JNI_FALSE;
+    }
+
+    const auto* srcPx = static_cast<const uint32_t*>(srcRaw);
+    auto* gmPx = static_cast<uint32_t*>(gmRaw);
+
+    const int sw = static_cast<int>(srcInfo.width);
+    const int sh = static_cast<int>(srcInfo.height);
+    const int gw = static_cast<int>(gmInfo.width);
+    const int gh = static_cast<int>(gmInfo.height);
+    const float boost = clampf(highlightBoostScale, 0.3f, 1.5f);
+    const GammaLuts& luts = getGammaLuts();
+
+    std::vector<float> rawGain(gw * gh, 0.0f);
+    const float sxScale = static_cast<float>(sw) / static_cast<float>(std::max(1, gw));
+    const float syScale = static_cast<float>(sh) / static_cast<float>(std::max(1, gh));
+
+    // Step 1: Compute per-block highlight luminance headroom (only lifts bright highlights >= 0.42 linear!)
+    parallelForRows(gh, [&](int yStart, int yEnd) {
+        for (int gy = yStart; gy < yEnd; ++gy) {
+            int sy = std::max(0, std::min(sh - 1, static_cast<int>((gy + 0.5f) * syScale)));
+            int gRow = gy * gw;
+            for (int gx = 0; gx < gw; ++gx) {
+                int sx = std::max(0, std::min(sw - 1, static_cast<int>((gx + 0.5f) * sxScale)));
+                uint32_t p = srcPx[sy * sw + sx];
+                float lr = luts.srgbToLin[p & 0xFF];
+                float lg = luts.srgbToLin[(p >> 8) & 0xFF];
+                float lb = luts.srgbToLin[(p >> 16) & 0xFF];
+
+                float linLuma = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+                float peakCh = std::max(lr, std::max(lg, lb));
+                float energy = 0.65f * linLuma + 0.35f * peakCh;
+
+                // Smooth perceptual ramp: shadows/midtones stay at 0.0 (1.0x SDR),
+                // bright skies, sunlight & neon signs smoothly climb to 1.0 (full 4.0x HDR OLED boost!)
+                float t = clampf((energy - 0.36f) / 0.64f, 0.0f, 1.0f);
+                float smooth = t * t * (3.0f - 2.0f * t);
+                rawGain[gRow + gx] = clampf(smooth * boost, 0.0f, 1.0f);
+            }
+        }
+    });
+
+    // Step 2: Soft edge-friendly blur on the 1/4-res gainmap so HDR transitions look natural with zero ringing
+    std::vector<float> smoothGain;
+    int blurR = std::max(2, std::min(6, gw / 180));
+    boxBlurFloat(rawGain, smoothGain, gw, gh, blurR);
+
+    const bool isAlpha8 = (gmInfo.format == ANDROID_BITMAP_FORMAT_A_8);
+    if (isAlpha8) {
+        auto* gmAlpha = static_cast<uint8_t*>(gmRaw);
+        for (int i = 0; i < gw * gh; ++i) {
+            gmAlpha[i] = toByte(smoothGain[i] * 255.0f);
+        }
+    } else {
+        for (int i = 0; i < gw * gh; ++i) {
+            uint8_t v = toByte(smoothGain[i] * 255.0f);
+            gmPx[i] = (0xFFu << 24) | (static_cast<uint32_t>(v) << 16) | (static_cast<uint32_t>(v) << 8) | static_cast<uint32_t>(v);
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, sdrBitmap);
+    AndroidBitmap_unlockPixels(env, outGainmapBitmap);
+    LOGI("Generated Ultra HDR Gainmap: %dx%d (A8=%d)", gw, gh, isAlpha8 ? 1 : 0);
+    return JNI_TRUE;
+}
+
 
 } // extern "C"

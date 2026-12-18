@@ -69,7 +69,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         focusStatus = resolvedStatus,
                         liveIso = telemetry.iso,
                         liveExposureNs = telemetry.exposureTimeNs,
-                        liveFocusDiopter = telemetry.focusDiopter
+                        liveFocusDiopter = telemetry.focusDiopter,
+                        isLowLightBoostActive = telemetry.isLowLightBoostActive
                     )
                 )
             }
@@ -121,8 +122,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 showProDrawer = (mode == CaptureMode.PRO)
             )
         }
-        val logActive = (mode == CaptureMode.CINEMATIC_VIDEO && _uiState.value.logVideoEnabled)
-        cameraController.updateControls(logToneCurve = logActive)
+        val stateNow = _uiState.value
+        val logActive = (mode == CaptureMode.CINEMATIC_VIDEO && stateNow.logVideoEnabled)
+        val llbActive = (mode == CaptureMode.NIGHT && stateNow.lowLightBoostEnabled)
+        cameraController.updateControls(logToneCurve = logActive, lowLightBoostEnabled = llbActive)
     }
 
     fun cycleOutputFormat() {
@@ -171,6 +174,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.hdrBracketingEnabled
         _uiState.update { it.copy(hdrBracketingEnabled = next) }
         showToast(if (next) "Multi-Exposure HDR Bracket ON (-2 to +2 EV)" else "Single-Exposure Detail Stack")
+    }
+
+    fun toggleUltraHdr() {
+        val next = !_uiState.value.ultraHdrEnabled
+        _uiState.update { it.copy(ultraHdrEnabled = next) }
+        showToast(if (next) "Ultra HDR Gainmap ON (OLED HDR Highlights)" else "Standard 8-Bit SDR Output")
+    }
+
+    fun setNightProfile(profile: NightProfile) {
+        _uiState.update { it.copy(nightProfile = profile) }
+        showToast("Night Mode: ${profile.label}")
+    }
+
+    fun toggleLowLightBoost() {
+        val next = !_uiState.value.lowLightBoostEnabled
+        _uiState.update { it.copy(lowLightBoostEnabled = next) }
+        val hwApply = next && (_uiState.value.mode == CaptureMode.NIGHT)
+        cameraController.updateControls(lowLightBoostEnabled = hwApply)
+        showToast(if (next) "Low Light Boost Preview ON" else "Low Light Boost Preview OFF")
     }
 
     fun toggleCameraFacing() {
@@ -492,6 +514,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         when (state.mode) {
             CaptureMode.CINEMATIC_VIDEO -> toggleVideoRecording()
+            CaptureMode.NIGHT -> runNightModeCapture()
             CaptureMode.SUPER_RES_8K -> runFullSensorHdrSuperResCapture()
             CaptureMode.PORTRAIT_8F -> runPortrait8FrameCapture()
             CaptureMode.PHOTO, CaptureMode.PRO -> runSingleOrRawCapture()
@@ -848,19 +871,23 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val drSpan = if (hdrEnabled) "HDR -2.0/+2.0 EV" else "Single-EV MFSR"
                 val exifDesc = "Merged $mergedCount full-sensor frames ($drSpan) | Sensor ${fullSensorW}x${fullSensorH} -> Output ${outW}x${outH} (${String.format("%.1f", outMp)}MP)"
 
+                val useUltraHdr = state.ultraHdrEnabled && state.capabilities.supportsUltraHdrGainmap && hdrEnabled
                 val uri = mediaExport.saveBitmap(
                     bitmap = finalBitmap,
                     format = state.outputFormat,
                     prefix = "LUMINA_HDR_${mergedCount}F_${outMp.roundToInt()}MP",
-                    exifDescription = exifDesc
+                    exifDescription = exifDesc,
+                    embedUltraHdrGainmap = useUltraHdr,
+                    maxHdrBoostRatio = 4.0f
                 )
 
                 if (finalBitmap !== outBitmap) finalBitmap.recycle()
                 outBitmap.recycle()
 
+                val hdrBadge = if (useUltraHdr) "Ultra HDR " else if (hdrEnabled) "HDR " else ""
                 finishCapture(
                     uri,
-                    "Saved ${mergedCount}F ${if (hdrEnabled) "HDR " else ""}Super-Res • ${outW}×${outH} (${String.format("%.1f", outMp)}MP)"
+                    "Saved ${mergedCount}F ${hdrBadge}Super-Res • ${outW}×${outH} (${String.format("%.1f", outMp)}MP)"
                 )
             } catch (e: OutOfMemoryError) {
                 finishCapture(null, "Memory limit reached — try 8F or standard mode")
@@ -869,6 +896,219 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 if (sessionHandle != 0L) {
                     NativeImageEngine.nativeDestroyHdrMfsrSession(sessionHandle)
+                }
+                burstTempDir.deleteRecursively()
+            }
+        }
+    }
+
+    // =========================================================================
+    // PART 5: TRUE NIGHT MODE (12-16 FRAME TEMPORAL NOISE REDUCTION + ULTRA HDR)
+    // =========================================================================
+    private fun runNightModeCapture() {
+        val state = _uiState.value
+        val profile = state.nightProfile
+        val burstTempDir = File(getApplication<Application>().cacheDir, "night_stack_${System.currentTimeMillis()}")
+
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingTitle = "Night Sight • Hold Steady (0/${profile.frameCount})",
+                    processingSubtitle = "${profile.label} • Gathering light...",
+                    processingProgress = 0.04f
+                )
+            }
+
+            var sessionHandle = 0L
+            try {
+                // Phase 1: Capture 12 or 16 long-exposure + highlight-guard frames to temp storage
+                val capturedFrames = cameraController.captureNightBurstSequence(
+                    frameCount = profile.frameCount,
+                    maxShutterMs = profile.maxShutterMs,
+                    burstTempDir = burstTempDir
+                ) { idx, total, role, iso, expNs ->
+                    val expStr = expNs?.let { ns ->
+                        val ms = ns / 1_000_000.0
+                        if (ms >= 100.0) String.format("%.2fs", ms / 1000.0) else "1/${(1_000_000_000.0 / ns.coerceAtLeast(1L)).toInt()}s"
+                    } ?: ""
+                    val isoStr = iso?.let { "ISO $it" } ?: ""
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = "Night Capture $idx/$total — Hold Steady",
+                            processingSubtitle = "$role • $isoStr $expStr".trim(),
+                            processingProgress = 0.05f + 0.42f * (idx.toFloat() / total.toFloat())
+                        )
+                    }
+                }
+
+                if (capturedFrames.isEmpty()) {
+                    finishCapture(null, "Night capture returned 0 frames")
+                    return@launch
+                }
+
+                // Phase 2: Measure sharpness of every frame -> Pick sharpest long-exposure anchor & reject shaken frames!
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Analyzing ${capturedFrames.size} Night Frames...",
+                        processingSubtitle = "Selecting sharpest anchor & rejecting motion blur",
+                        processingProgress = 0.50f
+                    )
+                }
+
+                val sharpnessScores = DoubleArray(capturedFrames.size)
+                var bestRefIdx = 0
+                var bestScore = -1.0
+
+                for (i in capturedFrames.indices) {
+                    val proxy = decodeFrameFromDisk(capturedFrames[i], targetMaxDim = 800)
+                    if (proxy != null) {
+                        val metrics = FloatArray(4)
+                        NativeImageEngine.nativeComputeSharpnessAndExposure(proxy, metrics)
+                        sharpnessScores[i] = metrics[0].toDouble()
+                        if (capturedFrames[i].targetEvOffset == 0f && sharpnessScores[i] > bestScore) {
+                            bestScore = sharpnessScores[i]
+                            bestRefIdx = i
+                        }
+                        proxy.recycle()
+                    }
+                }
+
+                // Phase 3: Sobel Gradient Sub-Pixel Alignment across all frames
+                val refProxy = decodeFrameFromDisk(capturedFrames[bestRefIdx], targetMaxDim = 800)
+                val proxyW = refProxy?.width ?: 800
+                val proxyH = refProxy?.height ?: 600
+                val shiftProxyX = FloatArray(capturedFrames.size)
+                val shiftProxyY = FloatArray(capturedFrames.size)
+
+                if (refProxy != null) {
+                    for (i in capturedFrames.indices) {
+                        if (i == bestRefIdx) continue
+                        val curProxy = decodeFrameFromDisk(capturedFrames[i], targetMaxDim = 800)
+                        if (curProxy != null) {
+                            if (curProxy.width == refProxy.width && curProxy.height == refProxy.height) {
+                                val outXY = FloatArray(2)
+                                NativeImageEngine.nativeEstimateGradientShift(refProxy, curProxy, outXY)
+                                shiftProxyX[i] = outXY[0]
+                                shiftProxyY[i] = outXY[1]
+                            }
+                            curProxy.recycle()
+                        }
+                    }
+                    refProxy.recycle()
+                }
+
+                // Decode Night output cleanly up to 4096px (~12MP full standard sensor) for razor-clean speed & RAM safety
+                val refFrame = capturedFrames[bestRefIdx]
+                val refDecoded = decodeFrameFromDisk(refFrame, targetMaxDim = 4096)
+                if (refDecoded == null) {
+                    finishCapture(null, "Failed to decode night anchor frame")
+                    return@launch
+                }
+                val outW = refDecoded.width
+                val outH = refDecoded.height
+                refDecoded.recycle()
+
+                sessionHandle = NativeImageEngine.nativeCreateNightSession(outW, outH)
+                if (sessionHandle == 0L) {
+                    finishCapture(null, "Not enough free RAM for Night Stack")
+                    return@launch
+                }
+
+                // Phase 4: Stream Anchor + Good-Sharpness Long-Exposure + Highlight-Guard Frames into C++ Linear Accumulator
+                val order = buildList {
+                    add(bestRefIdx)
+                    for (i in capturedFrames.indices) {
+                        if (i != bestRefIdx) add(i)
+                    }
+                }
+
+                var mergedCount = 0
+                val sharpnessFloor = bestScore * 0.42 // automatically drop severely hand-shaken outliers!
+
+                for ((step, idx) in order.withIndex()) {
+                    val frame = capturedFrames[idx]
+                    val isRef = (idx == bestRefIdx)
+                    val isGuard = (frame.targetEvOffset < -0.5f)
+                    if (!isRef && !isGuard && bestScore > 20.0 && sharpnessScores[idx] < sharpnessFloor) {
+                        continue
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = "C++ Temporal Denoise ${step + 1}/${order.size}...",
+                            processingSubtitle = frame.roleLabel,
+                            processingProgress = 0.55f + 0.32f * ((step + 1).toFloat() / order.size.toFloat())
+                        )
+                    }
+
+                    val bmp = decodeFrameFromDisk(frame, targetMaxDim = 4096) ?: continue
+                    try {
+                        val sxScale = bmp.width.toFloat() / proxyW.toFloat().coerceAtLeast(1f)
+                        val syScale = bmp.height.toFloat() / proxyH.toFloat().coerceAtLeast(1f)
+                        val expRatio = if (isGuard) 0.25f else 1.0f
+
+                        val ok = NativeImageEngine.nativeAccumulateNightFrame(
+                            sessionHandle = sessionHandle,
+                            frameBitmap = bmp,
+                            shiftX = shiftProxyX[idx] * sxScale,
+                            shiftY = shiftProxyY[idx] * syScale,
+                            exposureRatio = expRatio,
+                            isReference = isRef
+                        )
+                        if (ok) mergedCount++
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+
+                // Phase 5: Adaptive Night Shadow Lift + YCbCr Chroma Denoise + Optional Ultra HDR Gainmap!
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Finishing Night Sight & Chroma Denoise...",
+                        processingSubtitle = if (state.ultraHdrEnabled) "Generating Ultra HDR City-Light Gainmap" else "Applying ${state.colorProfile.label}",
+                        processingProgress = 0.90f
+                    )
+                }
+
+                val outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                val finalized = NativeImageEngine.nativeFinalizeNightSession(
+                    sessionHandle = sessionHandle,
+                    outputBitmap = outBitmap,
+                    shadowLift = if (profile == NightProfile.TRIPOD_ASTRO) 0.68f else 0.54f,
+                    chromaDenoiseStrength = 0.78f
+                )
+
+                NativeImageEngine.nativeDestroyNightSession(sessionHandle)
+                sessionHandle = 0L
+
+                val finalBitmap = if (finalized) applyColorProfile(outBitmap, state.colorProfile) else outBitmap
+                val useUltraHdr = state.ultraHdrEnabled && state.capabilities.supportsUltraHdrGainmap
+                val exifDesc = "Night Mode (${profile.label} | Merged $mergedCount frames | UltraHDR=$useUltraHdr)"
+
+                val uri = mediaExport.saveBitmap(
+                    bitmap = finalBitmap,
+                    format = state.outputFormat,
+                    prefix = "LUMINA_NIGHT_${mergedCount}F",
+                    exifDescription = exifDesc,
+                    embedUltraHdrGainmap = useUltraHdr,
+                    maxHdrBoostRatio = 3.5f
+                )
+
+                if (finalBitmap !== outBitmap) finalBitmap.recycle()
+                outBitmap.recycle()
+
+                finishCapture(
+                    uri,
+                    "Saved ${mergedCount}F Night Sight${if (useUltraHdr) " (Ultra HDR)" else ""}"
+                )
+            } catch (e: OutOfMemoryError) {
+                finishCapture(null, "Low memory during Night Stack")
+            } catch (e: Exception) {
+                finishCapture(null, "Night Mode Error: ${e.message}")
+            } finally {
+                if (sessionHandle != 0L) {
+                    NativeImageEngine.nativeDestroyNightSession(sessionHandle)
                 }
                 burstTempDir.deleteRecursively()
             }

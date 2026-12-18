@@ -42,9 +42,38 @@ object NativeImageEngine {
 
     external fun nativeDestroyHdrMfsrSession(sessionHandle: Long)
 
+    // Part 5: True Multi-Frame Night Mode (12-16 Frame Temporal Noise Reduction + Highlight Guard)
+    external fun nativeCreateNightSession(
+        outWidth: Int,
+        outHeight: Int
+    ): Long
+
+    external fun nativeAccumulateNightFrame(
+        sessionHandle: Long,
+        frameBitmap: Bitmap,
+        shiftX: Float,
+        shiftY: Float,
+        exposureRatio: Float,
+        isReference: Boolean
+    ): Boolean
+
+    external fun nativeFinalizeNightSession(
+        sessionHandle: Long,
+        outputBitmap: Bitmap,
+        shadowLift: Float = 0.55f,
+        chromaDenoiseStrength: Float = 0.72f
+    ): Boolean
+
+    external fun nativeDestroyNightSession(sessionHandle: Long)
+
+    // Part 5: Ultra HDR Gainmap Generator (1/4-Res Linear Luminance Headroom Map for Android 14+ OLED HDR!)
+    external fun nativeGenerateUltraHdrGainmap(
+        sdrBitmap: Bitmap,
+        outGainmapBitmap: Bitmap,
+        highlightBoostScale: Float = 1.0f
+    ): Boolean
+
     // Part 3: Real Hardware 8-Frame Pro Portrait (4 High-Res + 4 Optical Focus-Sweep Depth)
-    // Outputs BOTH the crisp 4-frame merged clean subject AND the packed RGB Depth+HairAlpha map
-    // (R = RGB-Guided Hair Alpha Matte, G = Physical Continuous Depth 0..1, B = Core Subject Mask)
     external fun nativeBuildPortrait8FrameMaps(
         hiResFrames: Array<Bitmap>,
         depthFrames: Array<Bitmap>,
@@ -60,14 +89,13 @@ object NativeImageEngine {
         outDepthAlphaBitmap: Bitmap
     ): Boolean
 
-    // Part 3: Physical Variable-Aperture Optical Bokeh Renderer (used both at capture AND live in Gallery Refocus!)
     external fun nativeRenderPortraitBokeh(
         cleanSharpBitmap: Bitmap,
         depthAlphaBitmap: Bitmap,
         outputBitmap: Bitmap,
         fStop: Float,
-        focusDepth: Float,       // 0.0 = subject foreground, 1.0 = far background (tap anywhere in Gallery!)
-        bokehStyle: Int          // 0 = Natural Optical, 1 = Leica Noctilux Swirl, 2 = Creamy Studio
+        focusDepth: Float,
+        bokehStyle: Int
     ): Boolean
 
     // Legacy compatibility wrappers
