@@ -1,14 +1,10 @@
 package com.luminapro.camera.ui
 
 import android.content.Context
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.util.Size as AndroidSize
-import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -34,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -45,45 +42,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.luminapro.camera.gpu.ProGpuViewfinderView
 import com.luminapro.camera.model.*
 import com.luminapro.camera.ui.theme.*
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sin
-
-private fun applyCenterCropTransform(
-    textureView: TextureView,
-    previewSize: AndroidSize,
-    sensorOrientation: Int
-) {
-    val viewW = textureView.width.toFloat()
-    val viewH = textureView.height.toFloat()
-    if (viewW <= 0f || viewH <= 0f) return
-
-    val isRotated = (sensorOrientation == 90 || sensorOrientation == 270)
-    val bufferW = if (isRotated) previewSize.height.toFloat() else previewSize.width.toFloat()
-    val bufferH = if (isRotated) previewSize.width.toFloat() else previewSize.height.toFloat()
-
-    val viewAspect = viewW / viewH
-    val bufferAspect = bufferW / bufferH
-
-    var scaleX = 1f
-    var scaleY = 1f
-    if (bufferAspect > viewAspect) {
-        scaleX = bufferAspect / viewAspect
-    } else {
-        scaleY = viewAspect / bufferAspect
-    }
-
-    val matrix = Matrix()
-    matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
-    textureView.setTransform(matrix)
-}
 
 @Composable
 fun CameraScreen(
@@ -93,12 +63,54 @@ fun CameraScreen(
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var gpuViewRef by remember { mutableStateOf<ProGpuViewfinderView?>(null) }
     var rollDegrees by remember { mutableFloatStateOf(0f) }
+    val rollDegreesRef = remember { mutableFloatStateOf(0f) }
 
     val reticleScale = remember { Animatable(1f) }
     val fe = state.focusExposure
+    val gpuConfig = remember(
+        state.colorProfile,
+        state.liveLutPreviewEnabled,
+        state.mode,
+        state.logVideoEnabled,
+        state.logToRec709Assist,
+        state.focusPeakingEnabled,
+        state.peakingColor,
+        state.zebrasEnabled,
+        state.showHistogram
+    ) {
+        state.toGpuPreviewConfig()
+    }
+
+    LaunchedEffect(gpuViewRef, gpuConfig) {
+        gpuViewRef?.updatePreviewConfig(gpuConfig)
+    }
+
+    LaunchedEffect(gpuViewRef, state.isProcessing, state.aiCompositionEnabled, state.mode, state.lockedPersonId) {
+        val needsAiFrames = !state.isProcessing &&
+            (state.mode == CaptureMode.CINEMATIC_VIDEO || state.aiCompositionEnabled || state.lockedPersonId != null)
+        gpuViewRef?.setAnalysisEnabled(needsAiFrames)
+    }
+
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> gpuViewRef?.onResume()
+                Lifecycle.Event.ON_PAUSE -> gpuViewRef?.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            gpuViewRef?.onPause()
+            viewModel.onSurfaceDestroyed()
+            gpuViewRef?.releaseRenderer()
+        }
+    }
 
     LaunchedEffect(fe.interactionId, fe.isAeAfLocked) {
         if (fe.isVisible) {
@@ -125,25 +137,14 @@ fun CameraScreen(
                 val ax = event.values[0]
                 val ay = event.values[1]
                 val angle = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble())).toFloat()
-                rollDegrees = rollDegrees * 0.8f + angle * 0.2f
+                val smoothed = rollDegrees * 0.8f + angle * 0.2f
+                rollDegrees = smoothed
+                rollDegreesRef.floatValue = smoothed
             }
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
         }
         if (sensor != null) sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
         onDispose { sm.unregisterListener(listener) }
-    }
-
-    LaunchedEffect(state.mode, state.aiCompositionEnabled, state.lockedPersonId) {
-        while (isActive) {
-            delay(220L)
-            val tv = textureViewRef
-            if (tv != null && tv.isAvailable && !state.isProcessing) {
-                val bmp = tv.getBitmap(320, 240)
-                if (bmp != null) {
-                    viewModel.analyzeLivePreviewFrame(bmp, rollDegrees)
-                }
-            }
-        }
     }
 
     Box(
@@ -225,27 +226,20 @@ fun CameraScreen(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                viewModel.onSurfaceAvailable(st) { previewSize, sensorOri ->
-                                    post { applyCenterCropTransform(this@apply, previewSize, sensorOri) }
-                                }
+                    ProGpuViewfinderView(ctx).apply {
+                        renderer.onSurfaceTextureReady = { st ->
+                            viewModel.onSurfaceAvailable(st) { previewSize, sensorOri ->
+                                updateStreamGeometry(previewSize, sensorOri)
                             }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                applyCenterCropTransform(
-                                    this@apply,
-                                    viewModel.cameraController.getPreviewSize(),
-                                    viewModel.cameraController.getSensorOrientation()
-                                )
-                            }
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                viewModel.onSurfaceDestroyed()
-                                return true
-                            }
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                         }
-                        textureViewRef = this
+                        renderer.onHistogramReady = { hist ->
+                            viewModel.onLiveHistogramUpdated(hist)
+                        }
+                        renderer.onAnalysisFrameReady = { bmp ->
+                            viewModel.analyzeLivePreviewFrame(bmp, rollDegreesRef.floatValue)
+                        }
+                        updatePreviewConfig(gpuConfig)
+                        gpuViewRef = this
                     }
                 }
             )
@@ -443,7 +437,7 @@ fun CameraScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (fe.isAeAfLocked) {
@@ -465,9 +459,38 @@ fun CameraScreen(
 
                 PillToggle(
                     label = state.colorProfile.label,
-                    active = state.colorProfile != ColorProfile.APPLE_NATURAL,
+                    active = state.liveLutPreviewEnabled && state.colorProfile != ColorProfile.APPLE_NATURAL,
                     accent = LeicaRed,
                     onClick = { viewModel.cycleColorProfile() }
+                )
+
+                PillToggle(
+                    label = if (state.focusPeakingEnabled) "PEAK ${state.peakingColor.label.uppercase()}" else "PEAK",
+                    active = state.focusPeakingEnabled,
+                    accent = Color(state.peakingColor.r, state.peakingColor.g, state.peakingColor.b),
+                    onClick = {
+                        if (!state.focusPeakingEnabled) {
+                            viewModel.toggleFocusPeaking()
+                        } else if (state.peakingColor == PeakingColor.CYAN) {
+                            viewModel.toggleFocusPeaking()
+                        } else {
+                            viewModel.cyclePeakingColor()
+                        }
+                    }
+                )
+
+                PillToggle(
+                    label = "ZEBRA",
+                    active = state.zebrasEnabled,
+                    accent = LeicaRed,
+                    onClick = { viewModel.toggleZebras() }
+                )
+
+                PillToggle(
+                    label = "HIST",
+                    active = state.showHistogram,
+                    accent = AppleGold,
+                    onClick = { viewModel.toggleHistogram() }
                 )
 
                 val isoLabel = fe.liveIso?.let { "ISO $it" } ?: "ISO --"
@@ -533,6 +556,18 @@ fun CameraScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                }
+            }
+
+            if (state.showHistogram) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    LiveRgbHistogramCard(
+                        histogram = state.histogram,
+                        onClick = { viewModel.toggleHistogram() }
+                    )
                 }
             }
         }
@@ -691,7 +726,8 @@ fun CameraScreen(
                 }
                 CaptureMode.CINEMATIC_VIDEO -> {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         PillToggle(
@@ -700,6 +736,14 @@ fun CameraScreen(
                             accent = AppleGold,
                             onClick = { viewModel.toggleLogVideo() }
                         )
+                        if (state.logVideoEnabled) {
+                            PillToggle(
+                                label = if (state.logToRec709Assist) "709 VIEW" else "FLAT LOG",
+                                active = state.logToRec709Assist,
+                                accent = MintOptimal,
+                                onClick = { viewModel.toggleLogToRec709Assist() }
+                            )
+                        }
                         listOf(35, 80, 150, 200).forEach { mbps ->
                             PillToggle(
                                 label = "${mbps}M",
@@ -718,6 +762,8 @@ fun CameraScreen(
                     params = state.manualParams,
                     evMin = state.capabilities.evMin,
                     evMax = state.capabilities.evMax,
+                    supportsManualFocus = state.capabilities.supportsFocusDistanceControl,
+                    minFocusDiopters = state.capabilities.minFocusDistanceDiopters,
                     onUpdate = { viewModel.updateManualParams(it) }
                 )
             }
@@ -843,6 +889,94 @@ fun CameraScreen(
     }
 }
 
+@Composable
+private fun LiveRgbHistogramCard(
+    histogram: HistogramData,
+    onClick: () -> Unit
+) {
+    val highClip = histogram.highlightClipPercent > 2.5f
+    val lowCrush = histogram.shadowCrushPercent > 8.0f
+
+    Column(
+        modifier = Modifier
+            .width(126.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xA80B0D13))
+            .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (lowCrush) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.25f))
+                )
+                Text("RGB", color = Color.White.copy(alpha = 0.7f), fontSize = 8.sp, fontWeight = FontWeight.Bold)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (highClip) {
+                    Text("CLIP", color = LeicaRed, fontSize = 8.sp, fontWeight = FontWeight.ExtraBold)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(if (highClip) LeicaRed else Color.White.copy(alpha = 0.25f))
+                )
+            }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+
+            val guide = Color.White.copy(alpha = 0.10f)
+            drawLine(guide, Offset(w * 0.25f, 0f), Offset(w * 0.25f, h), strokeWidth = 1f)
+            drawLine(guide, Offset(w * 0.50f, 0f), Offset(w * 0.50f, h), strokeWidth = 1f)
+            drawLine(guide, Offset(w * 0.75f, 0f), Offset(w * 0.75f, h), strokeWidth = 1f)
+
+            fun drawChannelCurve(bins: FloatArray, fillColor: Color, strokeColor: Color) {
+                if (bins.size < 2) return
+                val stepX = w / (bins.size - 1).toFloat()
+                val fillPath = Path().apply {
+                    moveTo(0f, h)
+                    for (i in bins.indices) {
+                        lineTo(i * stepX, h - bins[i].coerceIn(0f, 1f) * h)
+                    }
+                    lineTo(w, h)
+                    close()
+                }
+                val strokePath = Path().apply {
+                    for (i in bins.indices) {
+                        val px = i * stepX
+                        val py = h - bins[i].coerceIn(0f, 1f) * h
+                        if (i == 0) moveTo(px, py) else lineTo(px, py)
+                    }
+                }
+                drawPath(fillPath, color = fillColor)
+                drawPath(strokePath, color = strokeColor, style = Stroke(width = 1.4f))
+            }
+
+            drawChannelCurve(histogram.blue, Color(0x383B82F6), Color(0xCC60A5FA))
+            drawChannelCurve(histogram.green, Color(0x3822C55E), Color(0xCC4ADE80))
+            drawChannelCurve(histogram.red, Color(0x38EF4444), Color(0xCCF87171))
+            drawChannelCurve(histogram.luma, Color(0x28FFFFFF), Color(0xE6FFFFFF))
+        }
+    }
+}
+
 private fun DrawScope.drawExposureSunIcon(center: Offset, radius: Float, color: Color) {
     drawCircle(color = color, radius = radius * 0.48f, center = center)
     val innerR = radius * 0.70f
@@ -890,10 +1024,13 @@ private fun ProManualControlsBar(
     params: ProManualParams,
     evMin: Int,
     evMax: Int,
+    supportsManualFocus: Boolean,
+    minFocusDiopters: Float,
     onUpdate: (ProManualParams) -> Unit
 ) {
     val safeMin = evMin.toFloat()
     val safeMax = max(evMin + 1, evMax).toFloat()
+    val maxDiopter = max(1.0f, minFocusDiopters)
 
     Column(
         modifier = Modifier
@@ -903,22 +1040,53 @@ private fun ProManualControlsBar(
             .background(Color(0xDD13161E))
             .border(1.dp, SubtleBorder, RoundedCornerShape(16.dp))
             .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            PillToggle(
-                label = if (params.autoExposure) "AE AUTO" else "AE MANUAL",
-                active = !params.autoExposure,
-                accent = AppleGold,
-                onClick = { onUpdate(params.copy(autoExposure = !params.autoExposure)) }
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PillToggle(
+                    label = if (params.autoExposure) "AE AUTO" else "AE MANUAL",
+                    active = !params.autoExposure,
+                    accent = AppleGold,
+                    onClick = { onUpdate(params.copy(autoExposure = !params.autoExposure)) }
+                )
+                if (supportsManualFocus) {
+                    val isMf = params.manualFocusDistance != null
+                    PillToggle(
+                        label = if (isMf) "MF" else "AF",
+                        active = isMf,
+                        accent = MintOptimal,
+                        onClick = {
+                            onUpdate(
+                                params.copy(
+                                    manualFocusDistance = if (isMf) null else (maxDiopter * 0.25f)
+                                )
+                            )
+                        }
+                    )
+                }
+            }
             Text("ISO ${params.iso}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             Text("WB ${params.whiteBalanceKelvin}K", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Text("EV ${if (params.evCompensation >= 0) "+" else ""}${params.evCompensation}", color = Color.White, fontSize = 11.sp)
+        }
+
+        if (supportsManualFocus && params.manualFocusDistance != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("MF", color = MintOptimal, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
+                Slider(
+                    value = params.manualFocusDistance.coerceIn(0f, maxDiopter),
+                    onValueChange = { onUpdate(params.copy(manualFocusDistance = it)) },
+                    valueRange = 0f..maxDiopter,
+                    modifier = Modifier.weight(1f),
+                    colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
+                )
+                val distLabel = if (params.manualFocusDistance < 0.12f) "∞" else String.format("%.1fD", params.manualFocusDistance)
+                Text(distLabel, color = MintOptimal, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+            }
         }
 
         if (params.autoExposure) {

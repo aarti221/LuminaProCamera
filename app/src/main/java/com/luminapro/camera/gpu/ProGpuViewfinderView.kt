@@ -1,0 +1,688 @@
+package com.luminapro.camera.gpu
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.util.Size
+import com.luminapro.camera.model.GpuPreviewConfig
+import com.luminapro.camera.model.HistogramData
+import com.luminapro.camera.model.PeakingColor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+class ProGpuViewfinderView(context: Context) : GLSurfaceView(context) {
+
+    val renderer: ProGpuCameraRenderer
+
+    init {
+        setEGLContextClientVersion(3)
+        preserveEGLContextOnPause = true
+        renderer = ProGpuCameraRenderer(this)
+        setRenderer(renderer)
+        renderMode = RENDERMODE_WHEN_DIRTY
+    }
+
+    fun updatePreviewConfig(config: GpuPreviewConfig) {
+        renderer.updateConfig(config)
+        requestRender()
+    }
+
+    fun updateStreamGeometry(previewSize: Size, sensorOrientation: Int) {
+        renderer.updateStreamGeometry(previewSize, sensorOrientation)
+        requestRender()
+    }
+
+    fun setAnalysisEnabled(enabled: Boolean) {
+        renderer.setAnalysisEnabled(enabled)
+    }
+
+    fun releaseRenderer() {
+        queueEvent { renderer.releaseResources() }
+    }
+}
+
+class ProGpuCameraRenderer(
+    private val glView: GLSurfaceView
+) : GLSurfaceView.Renderer {
+
+    companion object {
+        private const val TAG = "ProGpuViewfinder"
+        private const val FBO_W = 160
+        private const val FBO_H = 120
+
+        // OpenGL ES 3.0 Vertex Shader
+        private const val VERTEX_SHADER_ES3 = """#version 300 es
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+uniform mat4 uMvpMatrix;
+uniform mat4 uStMatrix;
+out vec2 vTexCoord;
+out vec2 vScreenUv;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 0.0, 1.0);
+    vTexCoord = (uStMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vScreenUv = aTexCoord;
+}
+"""
+
+        // OpenGL ES 3.0 Fragment Shader: Live Leica/Apple LUTs + Log-to-Rec.709 Assist +
+        // 3x3 Sobel GPU Focus Peaking + Animated Broadcast Highlight Zebras
+        private const val FRAGMENT_SHADER_ES3 = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+
+uniform samplerExternalOES uCameraTex;
+uniform int uLutPreset;
+uniform int uLogAssist;
+uniform int uFocusPeaking;
+uniform vec3 uPeakingColor;
+uniform float uPeakingSensitivity;
+uniform int uZebras;
+uniform float uZebraThreshold;
+uniform float uTimeSec;
+uniform vec2 uTexelSize;
+
+in vec2 vTexCoord;
+in vec2 vScreenUv;
+out vec4 fragColor;
+
+float calcLuma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 applyLogToRec709MonitoringLut(vec3 c) {
+    // Inverse flat Log tone curve -> punchy Rec.709 broadcast monitoring look
+    vec3 x = clamp((c - 0.06) / 0.89, 0.0, 1.0);
+    vec3 sCurve = x * x * (3.0 - 2.0 * x);
+    vec3 graded = mix(x, sCurve, 0.72);
+    float l = calcLuma(graded);
+    graded = mix(vec3(l), graded, 1.24);
+    return clamp(graded, 0.0, 1.0);
+}
+
+vec3 applyLeicaAppleLut(vec3 rgb, int preset, vec2 screenUv) {
+    vec3 c = rgb;
+    if (preset == 1) {
+        // Leica Vibrant
+        c *= vec3(1.04, 1.02, 1.05);
+        float l = calcLuma(c);
+        c = mix(vec3(l), c, 1.12);
+    } else if (preset == 2) {
+        // Leica Authentic (filmic shadow roll-off + rich reds + gentle natural optical vignette)
+        c = vec3(
+            pow(clamp(c.r, 0.0, 1.0), 1.06) * 1.03,
+            pow(clamp(c.g, 0.0, 1.0), 1.08),
+            pow(clamp(c.b, 0.0, 1.0), 1.10) * 0.97
+        );
+        vec2 d = screenUv * 2.0 - 1.0;
+        float vig = clamp(1.0 - dot(d, d) * 0.14, 0.55, 1.0);
+        c *= vig;
+    } else if (preset == 3) {
+        // Apple Rich Contrast
+        c = (c - 0.5) * 1.18 + 0.5;
+    } else if (preset == 4) {
+        // Cinematic Teal & Orange
+        float l = clamp(calcLuma(c), 0.0, 1.0);
+        c.r += l * 0.07 - (1.0 - l) * 0.05;
+        c.g += (1.0 - l) * 0.02;
+        c.b += (1.0 - l) * 0.09 - l * 0.04;
+    } else if (preset == 5) {
+        // Leica Monochrom High-Contrast B&W
+        float bw = dot(c, vec3(0.25, 0.62, 0.13));
+        bw = (bw - 0.5) * 1.28 + 0.5;
+        c = vec3(bw);
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+void main() {
+    vec3 rawRgb = texture(uCameraTex, vTexCoord).rgb;
+    vec3 color = rawRgb;
+
+    // 1. Optional Log-to-Rec.709 Monitoring Assist (display-only while recording flat Log)
+    if (uLogAssist == 1) {
+        color = applyLogToRec709MonitoringLut(color);
+    }
+
+    // 2. Real-Time Leica / Apple Color Profile LUT
+    if (uLutPreset > 0) {
+        color = applyLeicaAppleLut(color, uLutPreset, vScreenUv);
+    }
+
+    // 3. Real-Time 3x3 Sobel GPU Focus Peaking (highlights razor-sharp edges in focus!)
+    if (uFocusPeaking == 1) {
+        vec2 dx = vec2(uTexelSize.x, 0.0);
+        vec2 dy = vec2(0.0, uTexelSize.y);
+
+        float tl = calcLuma(texture(uCameraTex, vTexCoord - dx - dy).rgb);
+        float t  = calcLuma(texture(uCameraTex, vTexCoord - dy).rgb);
+        float tr = calcLuma(texture(uCameraTex, vTexCoord + dx - dy).rgb);
+        float l  = calcLuma(texture(uCameraTex, vTexCoord - dx).rgb);
+        float r  = calcLuma(texture(uCameraTex, vTexCoord + dx).rgb);
+        float bl = calcLuma(texture(uCameraTex, vTexCoord - dx + dy).rgb);
+        float b  = calcLuma(texture(uCameraTex, vTexCoord + dy).rgb);
+        float br = calcLuma(texture(uCameraTex, vTexCoord + dx + dy).rgb);
+
+        float gx = -tl + tr - 2.0 * l + 2.0 * r - bl + br;
+        float gy = -tl - 2.0 * t - tr + bl + 2.0 * b + br;
+        float edge = sqrt(gx * gx + gy * gy);
+
+        float peakMask = smoothstep(uPeakingSensitivity, uPeakingSensitivity + 0.14, edge);
+        color = mix(color, uPeakingColor, peakMask * 0.85);
+    }
+
+    // 4. Broadcast Highlight Clipping Zebras (diagonal animated stripes above 94% IRE)
+    if (uZebras == 1) {
+        float peakCh = max(rawRgb.r, max(rawRgb.g, rawRgb.b));
+        float rawLuma = calcLuma(rawRgb);
+        if (peakCh >= uZebraThreshold || rawLuma >= uZebraThreshold) {
+            float diag = gl_FragCoord.x + gl_FragCoord.y - uTimeSec * 42.0;
+            float stripe = step(0.5, fract(diag / 14.0));
+            vec3 zebraCol = mix(vec3(0.08, 0.08, 0.10), vec3(1.0, 0.28, 0.22), stripe);
+            color = mix(color, zebraCol, 0.72);
+        }
+    }
+
+    fragColor = vec4(color, 1.0);
+}
+"""
+
+        // ESSL 1.00 Compatibility Fallback (for GPUs lacking GL_OES_EGL_image_external_essl3)
+        private const val VERTEX_SHADER_ES2 = """
+attribute vec2 aPosition;
+attribute vec2 aTexCoord;
+uniform mat4 uMvpMatrix;
+uniform mat4 uStMatrix;
+varying vec2 vTexCoord;
+varying vec2 vScreenUv;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 0.0, 1.0);
+    vTexCoord = (uStMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vScreenUv = aTexCoord;
+}
+"""
+
+        private const val FRAGMENT_SHADER_ES2 = """#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+uniform int uLutPreset;
+uniform int uLogAssist;
+uniform int uFocusPeaking;
+uniform vec3 uPeakingColor;
+uniform float uPeakingSensitivity;
+uniform int uZebras;
+uniform float uZebraThreshold;
+uniform float uTimeSec;
+uniform vec2 uTexelSize;
+varying vec2 vTexCoord;
+varying vec2 vScreenUv;
+float calcLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+void main() {
+    vec3 rawRgb = texture2D(uCameraTex, vTexCoord).rgb;
+    vec3 color = rawRgb;
+    if (uLogAssist == 1) {
+        vec3 x = clamp((color - 0.06) / 0.89, 0.0, 1.0);
+        color = mix(x, x * x * (3.0 - 2.0 * x), 0.72);
+    }
+    if (uLutPreset == 5) {
+        float bw = (dot(color, vec3(0.25, 0.62, 0.13)) - 0.5) * 1.28 + 0.5;
+        color = vec3(clamp(bw, 0.0, 1.0));
+    } else if (uLutPreset == 3) {
+        color = clamp((color - 0.5) * 1.18 + 0.5, 0.0, 1.0);
+    } else if (uLutPreset == 1) {
+        color = clamp(color * vec3(1.04, 1.02, 1.05), 0.0, 1.0);
+    }
+    if (uFocusPeaking == 1) {
+        vec2 dx = vec2(uTexelSize.x, 0.0);
+        vec2 dy = vec2(0.0, uTexelSize.y);
+        float gx = -calcLuma(texture2D(uCameraTex, vTexCoord - dx).rgb) + calcLuma(texture2D(uCameraTex, vTexCoord + dx).rgb);
+        float gy = -calcLuma(texture2D(uCameraTex, vTexCoord - dy).rgb) + calcLuma(texture2D(uCameraTex, vTexCoord + dy).rgb);
+        float edge = sqrt(gx * gx + gy * gy) * 2.5;
+        color = mix(color, uPeakingColor, smoothstep(uPeakingSensitivity, uPeakingSensitivity + 0.14, edge) * 0.85);
+    }
+    if (uZebras == 1 && max(rawRgb.r, max(rawRgb.g, rawRgb.b)) >= uZebraThreshold) {
+        float stripe = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y - uTimeSec * 42.0) / 14.0));
+        color = mix(color, mix(vec3(0.1), vec3(1.0, 0.28, 0.22), stripe), 0.7);
+    }
+    gl_FragColor = vec4(color, 1.0);
+}
+"""
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    var onSurfaceTextureReady: ((SurfaceTexture) -> Unit)? = null
+    var onHistogramReady: ((HistogramData) -> Unit)? = null
+    var onAnalysisFrameReady: ((Bitmap) -> Unit)? = null
+
+    @Volatile
+    private var config = GpuPreviewConfig()
+    @Volatile
+    private var previewSize = Size(1920, 1080)
+    @Volatile
+    private var sensorOrientation = 90
+    @Volatile
+    private var analysisEnabled = true
+
+    private var viewWidth = 1080
+    private var viewHeight = 1920
+
+    private var program = 0
+    private var oesTexId = 0
+    private var surfaceTexture: SurfaceTexture? = null
+    private var frameAvailable = false
+
+    // Tiny 160x120 offscreen FBO for zero-stall Live RGB Histogram + AI Vision readback
+    private var fboId = 0
+    private var fboTexId = 0
+    private val readbackBytes: ByteBuffer = ByteBuffer.allocateDirect(FBO_W * FBO_H * 4).order(ByteOrder.nativeOrder())
+    private var lastReadbackMs = 0L
+    private var startTimeMs = System.currentTimeMillis()
+
+    private var aPositionLoc = 0
+    private var aTexCoordLoc = 1
+    private var uMvpMatrixLoc = -1
+    private var uStMatrixLoc = -1
+    private var uCameraTexLoc = -1
+    private var uLutPresetLoc = -1
+    private var uLogAssistLoc = -1
+    private var uFocusPeakingLoc = -1
+    private var uPeakingColorLoc = -1
+    private var uPeakingSensLoc = -1
+    private var uZebrasLoc = -1
+    private var uZebraThreshLoc = -1
+    private var uTimeSecLoc = -1
+    private var uTexelSizeLoc = -1
+
+    private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val fboMvpMatrix = FloatArray(16).apply {
+        Matrix.setIdentityM(this, 0)
+        // Flip Y when rendering into readback FBO so row 0 of glReadPixels is top-of-frame for Android Bitmap!
+        Matrix.scaleM(this, 0, 1f, -1f, 1f)
+    }
+
+    private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(
+                floatArrayOf(
+                    -1f, -1f, 0f, 0f,
+                     1f, -1f, 1f, 0f,
+                    -1f,  1f, 0f, 1f,
+                     1f,  1f, 1f, 1f
+                )
+            )
+            position(0)
+        }
+
+    fun updateConfig(newConfig: GpuPreviewConfig) {
+        config = newConfig
+    }
+
+    fun updateStreamGeometry(size: Size, orientation: Int) {
+        previewSize = size
+        sensorOrientation = orientation
+        recomputeCenterCropMvp()
+    }
+
+    fun setAnalysisEnabled(enabled: Boolean) {
+        analysisEnabled = enabled
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, eglConfig: EGLConfig?) {
+        GLES30.glClearColor(0.027f, 0.031f, 0.043f, 1f)
+        startTimeMs = System.currentTimeMillis()
+
+        program = buildProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
+        if (program == 0) {
+            Log.w(TAG, "ES3 external shader failed, falling back to ESSL 1.00")
+            program = buildProgram(VERTEX_SHADER_ES2, FRAGMENT_SHADER_ES2)
+        }
+
+        if (program != 0) {
+            aPositionLoc = GLES30.glGetAttribLocation(program, "aPosition")
+            aTexCoordLoc = GLES30.glGetAttribLocation(program, "aTexCoord")
+            uMvpMatrixLoc = GLES30.glGetUniformLocation(program, "uMvpMatrix")
+            uStMatrixLoc = GLES30.glGetUniformLocation(program, "uStMatrix")
+            uCameraTexLoc = GLES30.glGetUniformLocation(program, "uCameraTex")
+            uLutPresetLoc = GLES30.glGetUniformLocation(program, "uLutPreset")
+            uLogAssistLoc = GLES30.glGetUniformLocation(program, "uLogAssist")
+            uFocusPeakingLoc = GLES30.glGetUniformLocation(program, "uFocusPeaking")
+            uPeakingColorLoc = GLES30.glGetUniformLocation(program, "uPeakingColor")
+            uPeakingSensLoc = GLES30.glGetUniformLocation(program, "uPeakingSensitivity")
+            uZebrasLoc = GLES30.glGetUniformLocation(program, "uZebras")
+            uZebraThreshLoc = GLES30.glGetUniformLocation(program, "uZebraThreshold")
+            uTimeSecLoc = GLES30.glGetUniformLocation(program, "uTimeSec")
+            uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
+        }
+
+        val texIds = IntArray(1)
+        GLES30.glGenTextures(1, texIds, 0)
+        oesTexId = texIds[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        setupReadbackFbo()
+
+        val st = SurfaceTexture(oesTexId)
+        st.setOnFrameAvailableListener {
+            synchronized(this) { frameAvailable = true }
+            glView.requestRender()
+        }
+        surfaceTexture = st
+        mainHandler.post { onSurfaceTextureReady?.invoke(st) }
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewWidth = width.coerceAtLeast(1)
+        viewHeight = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, viewWidth, viewHeight)
+        recomputeCenterCropMvp()
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val st = surfaceTexture ?: return
+        val shouldLatch = synchronized(this) {
+            val avail = frameAvailable
+            frameAvailable = false
+            avail
+        }
+        if (shouldLatch) {
+            try {
+                st.updateTexImage()
+                st.getTransformMatrix(stMatrix)
+            } catch (_: Exception) {
+                return
+            }
+        }
+
+        if (program == 0) return
+        val cfg = config
+        val elapsedSec = ((System.currentTimeMillis() - startTimeMs) % 600_000L) / 1000f
+
+        // 1. Render Full-Screen Live GPU Viewfinder (LUTs + Log Assist + Focus Peaking + Zebras)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewWidth, viewHeight)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        drawQuad(
+            matrix = mvpMatrix,
+            lutPreset = cfg.lutPreset,
+            logAssist = if (cfg.logToRec709Assist) 1 else 0,
+            peaking = if (cfg.focusPeakingEnabled) 1 else 0,
+            peakingColor = cfg.peakingColor,
+            peakingSens = cfg.peakingSensitivity,
+            zebras = if (cfg.zebrasEnabled) 1 else 0,
+            zebraThresh = cfg.zebraThreshold,
+            timeSec = elapsedSec,
+            texelW = 1f / viewWidth.toFloat(),
+            texelH = 1f / viewHeight.toFloat()
+        )
+
+        // 2. Throttled (~5 Hz) Zero-Stall 160x120 Offscreen FBO Readback -> Live RGB Histogram + AI Frame
+        val now = System.currentTimeMillis()
+        if (fboId != 0 && (cfg.histogramEnabled || analysisEnabled) && (now - lastReadbackMs >= 200L)) {
+            lastReadbackMs = now
+            performCompactFboReadback(cfg)
+        }
+    }
+
+    private fun performCompactFboReadback(cfg: GpuPreviewConfig) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+        GLES30.glViewport(0, 0, FBO_W, FBO_H)
+
+        // Render clean image (no zebras or focus peaking overlays) so Histogram & ML Kit stay pure!
+        drawQuad(
+            matrix = fboMvpMatrix,
+            lutPreset = if (cfg.liveLutEnabled) cfg.lutPreset else 0,
+            logAssist = if (cfg.logToRec709Assist) 1 else 0,
+            peaking = 0,
+            peakingColor = cfg.peakingColor,
+            peakingSens = cfg.peakingSensitivity,
+            zebras = 0,
+            zebraThresh = cfg.zebraThreshold,
+            timeSec = 0f,
+            texelW = 1f / FBO_W.toFloat(),
+            texelH = 1f / FBO_H.toFloat()
+        )
+
+        readbackBytes.rewind()
+        GLES30.glReadPixels(0, 0, FBO_W, FBO_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readbackBytes)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        if (cfg.histogramEnabled) {
+            val hist = computeHistogramFromRgba(readbackBytes, FBO_W * FBO_H)
+            onHistogramReady?.invoke(hist)
+        }
+
+        if (analysisEnabled && onAnalysisFrameReady != null) {
+            readbackBytes.rewind()
+            val bmp = Bitmap.createBitmap(FBO_W, FBO_H, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(readbackBytes)
+            onAnalysisFrameReady?.invoke(bmp)
+        }
+    }
+
+    private fun computeHistogramFromRgba(buf: ByteBuffer, totalPx: Int): HistogramData {
+        val rBins = IntArray(64)
+        val gBins = IntArray(64)
+        val bBins = IntArray(64)
+        val lBins = IntArray(64)
+        var clippedHigh = 0
+        var crushedLow = 0
+
+        var samples = 0
+        var idx = 0
+        val totalBytes = totalPx * 4
+        while (idx + 3 < totalBytes) {
+            val r = buf.get(idx).toInt() and 0xFF
+            val g = buf.get(idx + 1).toInt() and 0xFF
+            val b = buf.get(idx + 2).toInt() and 0xFF
+            val l = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+
+            rBins[r shr 2]++
+            gBins[g shr 2]++
+            bBins[b shr 2]++
+            lBins[l shr 2]++
+
+            if (r >= 245 || g >= 245 || b >= 245) clippedHigh++
+            if (l <= 10) crushedLow++
+
+            samples++
+            idx += 8
+        }
+
+        var maxPeak = 1
+        for (i in 2..61) {
+            if (rBins[i] > maxPeak) maxPeak = rBins[i]
+            if (gBins[i] > maxPeak) maxPeak = gBins[i]
+            if (bBins[i] > maxPeak) maxPeak = bBins[i]
+            if (lBins[i] > maxPeak) maxPeak = lBins[i]
+        }
+        val invPeak = 1f / maxPeak.toFloat()
+
+        val rNorm = FloatArray(64) { (rBins[it] * invPeak).coerceIn(0f, 1f) }
+        val gNorm = FloatArray(64) { (gBins[it] * invPeak).coerceIn(0f, 1f) }
+        val bNorm = FloatArray(64) { (bBins[it] * invPeak).coerceIn(0f, 1f) }
+        val lNorm = FloatArray(64) { (lBins[it] * invPeak).coerceIn(0f, 1f) }
+
+        val denom = samples.coerceAtLeast(1).toFloat()
+        return HistogramData(
+            red = rNorm,
+            green = gNorm,
+            blue = bNorm,
+            luma = lNorm,
+            highlightClipPercent = (clippedHigh * 100f) / denom,
+            shadowCrushPercent = (crushedLow * 100f) / denom
+        )
+    }
+
+    private fun drawQuad(
+        matrix: FloatArray,
+        lutPreset: Int,
+        logAssist: Int,
+        peaking: Int,
+        peakingColor: PeakingColor,
+        peakingSens: Float,
+        zebras: Int,
+        zebraThresh: Float,
+        timeSec: Float,
+        texelW: Float,
+        texelH: Float
+    ) {
+        GLES30.glUseProgram(program)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        if (uCameraTexLoc >= 0) GLES30.glUniform1i(uCameraTexLoc, 0)
+
+        if (uMvpMatrixLoc >= 0) GLES30.glUniformMatrix4fv(uMvpMatrixLoc, 1, false, matrix, 0)
+        if (uStMatrixLoc >= 0) GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+        if (uLutPresetLoc >= 0) GLES30.glUniform1i(uLutPresetLoc, lutPreset)
+        if (uLogAssistLoc >= 0) GLES30.glUniform1i(uLogAssistLoc, logAssist)
+        if (uFocusPeakingLoc >= 0) GLES30.glUniform1i(uFocusPeakingLoc, peaking)
+        if (uPeakingColorLoc >= 0) GLES30.glUniform3f(uPeakingColorLoc, peakingColor.r, peakingColor.g, peakingColor.b)
+        if (uPeakingSensLoc >= 0) GLES30.glUniform1f(uPeakingSensLoc, peakingSens)
+        if (uZebrasLoc >= 0) GLES30.glUniform1i(uZebrasLoc, zebras)
+        if (uZebraThreshLoc >= 0) GLES30.glUniform1f(uZebraThreshLoc, zebraThresh)
+        if (uTimeSecLoc >= 0) GLES30.glUniform1f(uTimeSecLoc, timeSec)
+        if (uTexelSizeLoc >= 0) GLES30.glUniform2f(uTexelSizeLoc, texelW, texelH)
+
+        quadVertices.position(0)
+        GLES30.glEnableVertexAttribArray(aPositionLoc)
+        GLES30.glVertexAttribPointer(aPositionLoc, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+
+        quadVertices.position(2)
+        GLES30.glEnableVertexAttribArray(aTexCoordLoc)
+        GLES30.glVertexAttribPointer(aTexCoordLoc, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES30.glDisableVertexAttribArray(aPositionLoc)
+        GLES30.glDisableVertexAttribArray(aTexCoordLoc)
+    }
+
+    private fun setupReadbackFbo() {
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        fboId = fbos[0]
+        fboTexId = texs[0]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTexId)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA,
+            FBO_W, FBO_H, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, fboTexId, 0
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun recomputeCenterCropMvp() {
+        val vw = viewWidth.toFloat().coerceAtLeast(1f)
+        val vh = viewHeight.toFloat().coerceAtLeast(1f)
+        val isRotated = (sensorOrientation == 90 || sensorOrientation == 270)
+        val bw = if (isRotated) previewSize.height.toFloat() else previewSize.width.toFloat()
+        val bh = if (isRotated) previewSize.width.toFloat() else previewSize.height.toFloat()
+
+        val viewAspect = vw / vh
+        val bufferAspect = bw / bh.coerceAtLeast(1f)
+
+        var sx = 1f
+        var sy = 1f
+        if (bufferAspect > viewAspect) {
+            sx = bufferAspect / viewAspect
+        } else {
+            sy = viewAspect / bufferAspect
+        }
+
+        Matrix.setIdentityM(mvpMatrix, 0)
+        Matrix.scaleM(mvpMatrix, 0, sx, sy, 1f)
+    }
+
+    private fun buildProgram(vertexSrc: String, fragSrc: String): Int {
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertexSrc)
+        if (vs == 0) return 0
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragSrc)
+        if (fs == 0) {
+            GLES30.glDeleteShader(vs)
+            return 0
+        }
+        val prog = GLES30.glCreateProgram()
+        GLES30.glAttachShader(prog, vs)
+        GLES30.glAttachShader(prog, fs)
+        GLES30.glLinkProgram(prog)
+        val linkStatus = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, linkStatus, 0)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
+        if (linkStatus[0] == 0) {
+            Log.e(TAG, "Program link failed: ${GLES30.glGetProgramInfoLog(prog)}")
+            GLES30.glDeleteProgram(prog)
+            return 0
+        }
+        return prog
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(shader, src)
+        GLES30.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            Log.e(TAG, "Shader compile failed ($type): ${GLES30.glGetShaderInfoLog(shader)}")
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    fun releaseResources() {
+        try {
+            surfaceTexture?.setOnFrameAvailableListener(null)
+            surfaceTexture?.release()
+            surfaceTexture = null
+        } catch (_: Exception) {
+        }
+        if (fboId != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
+            fboId = 0
+        }
+        if (fboTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(fboTexId), 0)
+            fboTexId = 0
+        }
+        if (oesTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(oesTexId), 0)
+            oesTexId = 0
+        }
+        if (program != 0) {
+            GLES30.glDeleteProgram(program)
+            program = 0
+        }
+    }
+}

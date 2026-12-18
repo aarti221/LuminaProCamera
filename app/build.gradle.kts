@@ -14,7 +14,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 1
-        versionName = "4.0.${(System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 0}"
+        versionName = "5.0.${(System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 0}"
 
         externalNativeBuild {
             cmake {
@@ -72,6 +72,7 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
 

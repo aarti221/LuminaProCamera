@@ -32,6 +32,12 @@ enum class BokehStyle(val label: String, val styleIndex: Int) {
     CREAMY_STUDIO("Creamy Studio", 2)
 }
 
+enum class PeakingColor(val label: String, val r: Float, val g: Float, val b: Float) {
+    RED("Red", 1.0f, 0.16f, 0.18f),
+    GOLD("Gold", 1.0f, 0.84f, 0.04f),
+    CYAN("Cyan", 0.0f, 0.92f, 1.0f)
+}
+
 enum class FlashSetting(val label: String) {
     OFF("OFF"),
     AUTO("AUTO"),
@@ -45,6 +51,37 @@ enum class FocusStatus(val label: String) {
     LOCKED("AE/AF LOCK"),
     FAILED("AF SEARCH")
 }
+
+data class HistogramData(
+    val red: FloatArray = FloatArray(64),
+    val green: FloatArray = FloatArray(64),
+    val blue: FloatArray = FloatArray(64),
+    val luma: FloatArray = FloatArray(64),
+    val highlightClipPercent: Float = 0f,
+    val shadowCrushPercent: Float = 0f
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HistogramData) return false
+        return highlightClipPercent == other.highlightClipPercent &&
+            shadowCrushPercent == other.shadowCrushPercent &&
+            luma.contentEquals(other.luma)
+    }
+
+    override fun hashCode(): Int = luma.contentHashCode()
+}
+
+data class GpuPreviewConfig(
+    val lutPreset: Int = 1,
+    val logToRec709Assist: Boolean = false,
+    val focusPeakingEnabled: Boolean = false,
+    val peakingColor: PeakingColor = PeakingColor.RED,
+    val peakingSensitivity: Float = 0.24f,
+    val zebrasEnabled: Boolean = false,
+    val zebraThreshold: Float = 0.94f,
+    val histogramEnabled: Boolean = true,
+    val liveLutEnabled: Boolean = true
+)
 
 data class FocusExposureState(
     val normalizedX: Float = 0.5f,
@@ -152,12 +189,19 @@ data class CameraUiState(
     val portraitBokehStyle: BokehStyle = BokehStyle.NATURAL_OPTICAL,
     val videoBitrateMbps: Int = 100,
     val logVideoEnabled: Boolean = true,
+    val logToRec709Assist: Boolean = true,
     val isRecordingVideo: Boolean = false,
     val recordingElapsedSec: Int = 0,
     val aiCompositionEnabled: Boolean = false,
     val composition: CompositionMetrics = CompositionMetrics(),
     val showGrid: Boolean = true,
     val showProDrawer: Boolean = false,
+    val showHistogram: Boolean = true,
+    val focusPeakingEnabled: Boolean = false,
+    val peakingColor: PeakingColor = PeakingColor.RED,
+    val zebrasEnabled: Boolean = false,
+    val liveLutPreviewEnabled: Boolean = true,
+    val histogram: HistogramData = HistogramData(),
     val manualParams: ProManualParams = ProManualParams(),
     val focusExposure: FocusExposureState = FocusExposureState(),
     val trackedPeople: List<TrackedPerson> = emptyList(),
@@ -169,4 +213,14 @@ data class CameraUiState(
     val statusToast: String? = null,
     val lastSavedUri: Uri? = null,
     val capabilities: HardwareCapabilities = HardwareCapabilities()
-)
+) {
+    fun toGpuPreviewConfig(): GpuPreviewConfig = GpuPreviewConfig(
+        lutPreset = if (liveLutPreviewEnabled) colorProfile.lutIndex else 0,
+        logToRec709Assist = (mode == CaptureMode.CINEMATIC_VIDEO && logVideoEnabled && logToRec709Assist),
+        focusPeakingEnabled = focusPeakingEnabled,
+        peakingColor = peakingColor,
+        zebrasEnabled = zebrasEnabled,
+        histogramEnabled = showHistogram,
+        liveLutEnabled = liveLutPreviewEnabled
+    )
+}

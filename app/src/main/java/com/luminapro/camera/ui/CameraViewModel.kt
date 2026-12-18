@@ -232,6 +232,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showGrid = !it.showGrid) }
     }
 
+    // =========================================================================
+    // PART 4: LIVE GPU VIEWFINDER TOGGLES (LUT, REC.709 ASSIST, PEAKING, ZEBRAS, HISTOGRAM)
+    // =========================================================================
+    fun toggleFocusPeaking() {
+        val next = !_uiState.value.focusPeakingEnabled
+        _uiState.update { it.copy(focusPeakingEnabled = next) }
+        showToast(if (next) "GPU Focus Peaking ON (${_uiState.value.peakingColor.label})" else "Focus Peaking OFF")
+    }
+
+    fun cyclePeakingColor() {
+        val entries = PeakingColor.entries
+        val next = entries[(_uiState.value.peakingColor.ordinal + 1) % entries.size]
+        _uiState.update { it.copy(peakingColor = next, focusPeakingEnabled = true) }
+        showToast("Focus Peaking: ${next.label}")
+    }
+
+    fun toggleZebras() {
+        val next = !_uiState.value.zebrasEnabled
+        _uiState.update { it.copy(zebrasEnabled = next) }
+        showToast(if (next) "Highlight Zebras ON (94% IRE)" else "Highlight Zebras OFF")
+    }
+
+    fun toggleHistogram() {
+        val next = !_uiState.value.showHistogram
+        _uiState.update { it.copy(showHistogram = next) }
+    }
+
+    fun toggleLogToRec709Assist() {
+        val next = !_uiState.value.logToRec709Assist
+        _uiState.update { it.copy(logToRec709Assist = next) }
+        showToast(if (next) "Rec.709 Monitoring LUT ON (Records Flat Log)" else "Viewing Raw Flat Log")
+    }
+
+    fun onLiveHistogramUpdated(hist: HistogramData) {
+        _uiState.update { it.copy(histogram = hist) }
+    }
+
     fun toggleProDrawer() {
         _uiState.update { it.copy(showProDrawer = !it.showProDrawer) }
     }
@@ -411,7 +448,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val people = aiAnalyzer.detectTrackedPeople(
                     bitmap = previewBitmap,
                     lockedPersonId = state.lockedPersonId,
-                    isMirrored = state.isFrontCamera
+                    isMirrored = false
                 )
 
                 val locked = people.firstOrNull { it.isLocked }
