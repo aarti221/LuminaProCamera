@@ -471,6 +471,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(portraitFStop = fStop.coerceIn(1.4f, 16.0f)) }
     }
 
+    fun setPortraitBokehStyle(style: BokehStyle) {
+        _uiState.update { it.copy(portraitBokehStyle = style) }
+        persistSettingsNow()
+        showToast("Portrait Lens: ${style.label}")
+    }
+
     fun cyclePortraitBokehStyle() {
         val entries = BokehStyle.entries
         val next = entries[(_uiState.value.portraitBokehStyle.ordinal + 1) % entries.size]

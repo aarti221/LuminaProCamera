@@ -1561,8 +1561,7 @@ fun CameraScreen(
                             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 BokehStyle.entries.forEach { bs ->
                                     PillToggle(bs.label, state.portraitBokehStyle == bs, Color.White) {
-                                        viewModel.setPortraitFStop(state.portraitFStop)
-                                        if (state.portraitBokehStyle != bs) viewModel.cyclePortraitBokehStyle()
+                                        viewModel.setPortraitBokehStyle(bs)
                                     }
                                 }
                             }
