@@ -2706,8 +2706,8 @@ class ProCamera2Controller(private val context: Context) {
         } else null
         val activeArrayRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val arrayMp = when {
-            pixelArraySize != null -> (pixelArraySize.width().toLong() * pixelArraySize.height().toLong()) / 1_000_000f
-            activeArrayRect != null -> (activeArrayRect.width().toLong() * activeArrayRect.height().toLong()) / 1_000_000f
+            pixelArraySize != null -> (pixelArraySize.width.toLong() * pixelArraySize.height.toLong()) / 1_000_000f
+            activeArrayRect != null -> (activeArrayRect.width.toLong() * activeArrayRect.height.toLong()) / 1_000_000f
             else -> 0f
         }
 
@@ -2719,10 +2719,10 @@ class ProCamera2Controller(private val context: Context) {
         } ?: rawCandidateMp
 
         val resolvedSize = if (useMaxSensor && pixelArraySize != null &&
-            pixelArraySize.width().toLong() * pixelArraySize.height().toLong() >
+            pixelArraySize.width.toLong() * pixelArraySize.height.toLong() >
             largestJpeg.width.toLong() * largestJpeg.height.toLong()
         ) {
-            Size(pixelArraySize.width(), pixelArraySize.height())
+            Size(pixelArraySize.width, pixelArraySize.height)
         } else {
             largestJpeg
         }
