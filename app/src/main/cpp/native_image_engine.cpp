@@ -1039,14 +1039,22 @@ Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeFinalizeHdrMfsrSe
                     float gn = clampf(g / 255.0f, 0.0f, 1.0f);
                     float bn = clampf(b / 255.0f, 0.0f, 1.0f);
                     float luma = 0.299f * rn + 0.587f * gn + 0.114f * bn;
-                    // Smooth S-curve around 0.5 while protecting deep shadows and highlight roll-off
+                    // Smooth S-curve around 0.5 + Chroma-Preserving Filmic Highlight Roll-Off
                     float sCurve = luma * luma * (3.0f - 2.0f * luma);
                     float targetLuma = luma + (sCurve - luma) * toneBoost;
                     float ratio = targetLuma / std::max(0.002f, luma);
-                    // Gentle saturation preservation
-                    r = clampf(rn * ratio, 0.0f, 1.0f) * 255.0f;
-                    g = clampf(gn * ratio, 0.0f, 1.0f) * 255.0f;
-                    b = clampf(bn * ratio, 0.0f, 1.0f) * 255.0f;
+                    float mr = rn * ratio;
+                    float mg = gn * ratio;
+                    float mb = bn * ratio;
+                    // Soft shoulder above 0.90 prevents harsh sky/sunset channel clipping & hue shift
+                    auto softRoll = [](float v) -> float {
+                        if (v <= 0.90f) return clampf(v, 0.0f, 1.0f);
+                        float over = v - 0.90f;
+                        return clampf(0.90f + 0.10f * (over / (over + 0.10f)), 0.0f, 1.0f);
+                    };
+                    r = softRoll(mr) * 255.0f;
+                    g = softRoll(mg) * 255.0f;
+                    b = softRoll(mb) * 255.0f;
                 }
 
                 outPixels[idx] = (0xFFu << 24) |
@@ -2154,16 +2162,42 @@ Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeFinalizeNightSess
                 int i = row + x;
 
                 float yc = yCh[i];
+                // 3x3 Shadow-Adaptive Edge-Preserving Bilateral Luma Denoise:
+                // Smooths high-ISO grain in dark flat regions when zoomed in,
+                // while preserving pinpoint stars and sharp architectural edges!
+                float yClean = yc;
+                if (yc < 78.0f) {
+                    float rangeSigma = (yc < 32.0f) ? 14.0f : 9.5f;
+                    float invTwoRangeSq = 1.0f / (2.0f * rangeSigma * rangeSigma);
+                    float bSum = yc * 2.0f;
+                    float bW = 2.0f;
+                    const int nyArr[3] = { ym, y, yp };
+                    const int nxArr[3] = { xm, x, xp };
+                    for (int ky = 0; ky < 3; ++ky) {
+                        int nRow = nyArr[ky] * w;
+                        for (int kx = 0; kx < 3; ++kx) {
+                            if (ky == 1 && kx == 1) continue;
+                            float yn = yCh[nRow + nxArr[kx]];
+                            float dy = yn - yc;
+                            float wt = std::exp(-(dy * dy) * invTwoRangeSq);
+                            bSum += yn * wt;
+                            bW += wt;
+                        }
+                    }
+                    float shadowBlend = clampf((78.0f - yc) / 56.0f, 0.0f, 1.0f) * chromaAmt;
+                    yClean = yc * (1.0f - shadowBlend) + (bSum / bW) * shadowBlend;
+                }
+
                 float yBlur = (
                     yCh[ym * w + xm] + 2.0f * yCh[ym * w + x] + yCh[ym * w + xp] +
-                    2.0f * yCh[row + xm] + 4.0f * yc + 2.0f * yCh[row + xp] +
+                    2.0f * yCh[row + xm] + 4.0f * yClean + 2.0f * yCh[row + xp] +
                     yCh[yp * w + xm] + 2.0f * yCh[yp * w + x] + yCh[yp * w + xp]
                 ) * (1.0f / 16.0f);
-                float detail = yc - yBlur;
+                float detail = yClean - yBlur;
                 // Strong noise gate in dark skies, crisp local detail on lit architecture/streets
-                float gate = clampf((yc - 18.0f) / 40.0f, 0.0f, 1.0f);
-                if (std::fabs(detail) < 2.2f) detail *= 0.25f;
-                float finalY = clampf(yc + detail * (0.65f * gate), 0.0f, 255.0f);
+                float gate = clampf((yClean - 24.0f) / 44.0f, 0.0f, 1.0f);
+                if (std::fabs(detail) < 2.6f) detail *= 0.20f;
+                float finalY = clampf(yClean + detail * (0.62f * gate), 0.0f, 255.0f);
 
                 // Stronger chroma denoise in shadows, preserve crisp saturated neon signs in highlights
                 float darkWeight = clampf(1.0f - (yc / 150.0f), 0.25f, 1.0f) * chromaAmt;

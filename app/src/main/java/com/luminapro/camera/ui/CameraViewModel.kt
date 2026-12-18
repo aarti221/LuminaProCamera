@@ -773,6 +773,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun toggleTimelapseRecording() {
         val state = _uiState.value
         if (!state.isRecordingTimelapse) {
+            if (!hasSafeFreeStorageMb(250L)) {
+                showToast("Low free storage — free at least 250MB before Timelapse")
+                return
+            }
             audioMeterManager.stopPreviewMetering()
             val file = mediaExport.createVideoOutputFile(prefix = "LUMINA_TL")
             val started = cameraController.startTimelapseRecording(
@@ -1090,6 +1094,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun runLongExposureNdCapture() {
+        if (!hasSafeFreeStorageMb(150L)) {
+            showToast("Low free storage — free at least 150MB before Long Exposure")
+            return
+        }
         val state = _uiState.value
         val style = state.longExposureStyle
         val targetFrames = state.longExposureFrames.frameCount
@@ -1177,7 +1185,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val ok = NativeImageEngine.nativeFinalizeLongExpSession(
                     sessionHandle = sessionHandle,
                     outputBitmap = outBmp,
-                    trailGlowBoost = if (style == LongExposureStyle.LIGHT_TRAILS) 1.0f else 0.0f
+                    trailGlowBoost = if (style == LongExposureStyle.LIGHT_TRAILS) (0.65f + state.betaUi.longExpNdStrength * 0.7f) else (state.betaUi.longExpNdStrength * 0.25f)
                 )
                 NativeImageEngine.nativeDestroyLongExpSession(sessionHandle)
                 sessionHandle = 0L
@@ -2102,6 +2110,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onShutterPressed() {
         val state = _uiState.value
+        if (state.starShot.isCapturing) {
+            stopStarShotEarlyNow()
+            return
+        }
         if (state.isCapturingLongExposure) {
             stopLongExposureEarlyNow()
             return
@@ -2208,7 +2220,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun dispatchPhotoCapture(mode: CaptureMode) {
         when (mode) {
-            CaptureMode.NIGHT -> runNightModeCapture()
+            CaptureMode.NIGHT -> if (_uiState.value.starShot.enabled) runNightStarShotSession() else runNightModeCapture()
             CaptureMode.SUPER_RES_8K -> runFullSensorHdrSuperResCapture()
             CaptureMode.PORTRAIT_8F -> runPortrait8FrameCapture()
             CaptureMode.PHOTO, CaptureMode.PRO -> runSingleOrRawCapture()
@@ -2445,6 +2457,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun runFullSensorHdrSuperResCapture() {
+        if (!hasSafeFreeStorageMb(200L)) {
+            showToast("Low free storage — free at least 200MB before HDR Super-Res")
+            return
+        }
         val state = _uiState.value
         val frameCount = state.superResFrameCount
         val hdrEnabled = state.hdrBracketingEnabled
@@ -2646,7 +2662,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val finalized = NativeImageEngine.nativeFinalizeHdrMfsrSession(
                     sessionHandle = sessionHandle,
                     outputBitmap = outBitmap,
-                    detailStrength = 1.15f,
+                    detailStrength = (0.85f + state.betaUi.superResDetailBoost * 0.65f).coerceIn(0.8f, 1.6f),
                     localToneBoost = if (hdrEnabled) 0.28f else 0.16f
                 )
 
@@ -2694,6 +2710,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     // PART 5: TRUE NIGHT MODE (12-16 FRAME TEMPORAL NOISE REDUCTION + ULTRA HDR)
     // =========================================================================
     private fun runNightModeCapture() {
+        if (!hasSafeFreeStorageMb(150L)) {
+            showToast("Low free storage — free at least 150MB before Night Mode")
+            return
+        }
         val state = _uiState.value
         val profile = state.nightProfile
         val burstTempDir = File(getApplication<Application>().cacheDir, "night_stack_${System.currentTimeMillis()}")
@@ -2912,6 +2932,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     //   • Saves companion Depth+Clean sidecar for live Post-Capture Refocus & f-Stop in Gallery!
     // =========================================================================
     private fun runPortrait8FrameCapture() {
+        if (!hasSafeFreeStorageMb(150L)) {
+            showToast("Low free storage — free at least 150MB before Portrait 8F")
+            return
+        }
         val state = _uiState.value
         val fStop = state.portraitFStop
         val bokehStyle = state.portraitBokehStyle
@@ -3075,6 +3099,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun toggleVideoRecording() {
         val state = _uiState.value
         if (!state.isRecordingVideo) {
+            if (!hasSafeFreeStorageMb(300L)) {
+                showToast("Low free storage — free at least 300MB before recording video")
+                return
+            }
             // Release preview AudioRecord BEFORE MediaRecorder claims the microphone!
             audioMeterManager.stopPreviewMetering()
             val prefMicDevice = audioMeterManager.findAudioDeviceInfo(state.selectedMicId)
@@ -3486,6 +3514,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         selfTimerJob?.cancel()
+        starShotTimerJob?.cancel()
         timelapseTimerJob?.cancel()
         burstCaptureJob?.cancel()
         persistSettingsNow()
