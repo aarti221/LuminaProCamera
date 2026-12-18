@@ -214,41 +214,6 @@ fun CameraScreen(
                     viewModel.stopAudioPreviewMeter()
                     gpuViewRef?.onPause()
                 }
-                CaptureMode.TIMELAPSE -> {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        val speedMult = (30f * state.timelapseInterval.seconds).roundToInt()
-                        Text(
-                            text = "${state.videoResolution.label} TIMELAPSE · ${speedMult}x SPEED (30FPS OUTPUT)",
-                            color = CyanPeak,
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            PillToggle(
-                                label = state.videoResolution.label,
-                                active = state.videoResolution == VideoResolution.UHD_4K,
-                                accent = AppleGold,
-                                onClick = { viewModel.toggleVideoResolution() }
-                            )
-                            TimelapseInterval.entries.forEach { iv ->
-                                PillToggle(
-                                    label = iv.label,
-                                    active = state.timelapseInterval == iv,
-                                    accent = CyanPeak,
-                                    onClick = { viewModel.setTimelapseInterval(iv) }
-                                )
-                            }
-                        }
-                    }
-                }
                 else -> {}
             }
         }
@@ -679,6 +644,42 @@ fun CameraScreen(
                     )
                 }
             }
+
+            if (state.mode == CaptureMode.TIMELAPSE) {
+                Column(modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    val speedMult = (30f * state.timelapseInterval.seconds).roundToInt()
+                    Text(
+                        text = "${state.videoResolution.label} TIMELAPSE · ${speedMult}x SPEED (30FPS OUTPUT)",
+                        color = CyanPeak,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PillToggle(
+                            label = state.videoResolution.label,
+                            active = state.videoResolution == VideoResolution.UHD_4K,
+                            accent = AppleGold,
+                            onClick = { viewModel.toggleVideoResolution() }
+                        )
+                        TimelapseInterval.entries.forEach { iv ->
+                            PillToggle(
+                                label = iv.label,
+                                active = state.timelapseInterval == iv,
+                                accent = CyanPeak,
+                                onClick = { viewModel.setTimelapseInterval(iv) }
+                            )
+                        }
+                    }
+                }
+        }
 
             // 2B. Blackmagic Cinema Monospace Telemetry Strip (in HYBRID & CINE HUD modes, or when recording/locked)
             val showTelemetry = state.hudStyle != HudStyle.APPLE_CLEAN ||
