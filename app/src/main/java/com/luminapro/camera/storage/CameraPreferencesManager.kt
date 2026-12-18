@@ -134,7 +134,6 @@ class CameraPreferencesManager(context: Context) {
             hudStyle = hudStyle,
             refreshRateMode = refreshRateMode,
             showGrid = prefs.getBoolean("showGrid", base.showGrid),
-            showHistogram = prefs.getBoolean("showHistogram", base.showHistogram),
             volumeButtonShutterEnabled = prefs.getBoolean("volumeButtonShutter", base.volumeButtonShutterEnabled),
             useMaxSensorArea = prefs.getBoolean("useMaxSensorArea", base.useMaxSensorArea),
             hdrBracketingEnabled = prefs.getBoolean("hdrBracketing", base.hdrBracketingEnabled),
