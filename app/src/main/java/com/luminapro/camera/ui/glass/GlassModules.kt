@@ -584,7 +584,7 @@ private fun GlassModuleStripBody(state: CameraUiState, vm: CameraViewModel, modu
                     GlassPill("$bitrate Mbps", active = state.videoBitrateMbps == bitrate) { vm.setVideoBitrate(bitrate) }
                 }
             }
-            StripNote("${state.videoBitrateMbps} Mbps · ${Math.round(state.videoBitrateMbps * 60 / 8)} MB per minute at 10-bit.")
+            StripNote("${state.videoBitrateMbps} Mbps · ${Math.round(state.videoBitrateMbps * 60.0 / 8.0)} MB per minute at 10-bit.")
         }
         GlassModule.TL_INTERVAL -> {
             GlassPillRow {
