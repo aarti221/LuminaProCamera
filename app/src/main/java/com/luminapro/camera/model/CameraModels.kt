@@ -18,10 +18,45 @@ enum class NightProfile(val label: String, val frameCount: Int, val maxShutterMs
     TRIPOD_ASTRO("16F Tripod", 16, 450L)
 }
 
+enum class ExposurePriorityMode(val shortLabel: String, val fullLabel: String) {
+    AUTO("AUTO", "Auto AE"),
+    SHUTTER_PRIORITY("S", "Shutter Priority"),
+    ISO_PRIORITY("ISO", "ISO Priority"),
+    MANUAL("M", "Full Manual")
+}
+
+enum class VideoDynamicRange(val label: String) {
+    SDR("SDR"),
+    LOG("LOG"),
+    HLG10("10-BIT HLG")
+}
+
+enum class VideoResolution(val label: String, val width: Int, val height: Int) {
+    FHD_1080P("1080P", 1920, 1080),
+    UHD_4K("4K", 3840, 2160)
+}
+
+data class CameraLensOption(
+    val id: String,
+    val cameraId: String,
+    val label: String,
+    val lensTag: String,
+    val focalLength35mm: Int,
+    val zoomRatio: Float,
+    val isPhysicalSwitch: Boolean
+)
+
 enum class OutputFormat(val label: String) {
     JPEG("JPEG"),
     HEIC("HEIC"),
-    RAW_DNG("RAW")
+    RAW_DNG("RAW"),
+    RAW_PLUS_JPEG("RAW+JPG")
+}
+
+enum class GalleryMediaFilter(val label: String) {
+    ALL("All"),
+    PHOTOS("Photos"),
+    VIDEOS("Videos")
 }
 
 enum class ColorProfile(val label: String, val lutIndex: Int) {
@@ -88,7 +123,7 @@ data class GpuPreviewConfig(
     val zebraThreshold: Float = 0.94f,
     val histogramEnabled: Boolean = true,
     val liveLutEnabled: Boolean = true,
-    val nightPreviewBoost: Float = 0f // 0.0 = off, >0.0 = GPU low-light viewfinder lift
+    val nightPreviewBoost: Float = 0f
 )
 
 data class FocusExposureState(
@@ -106,6 +141,8 @@ data class FocusExposureState(
     val liveExposureNs: Long? = null,
     val liveFocusDiopter: Float? = null,
     val isLowLightBoostActive: Boolean = false,
+    val activePhysicalLensId: String? = null,
+    val activeFocalLength35mm: Int? = null,
     val interactionId: Long = 0L
 ) {
     val evStops: Float
@@ -118,13 +155,17 @@ data class FocusExposureState(
 }
 
 data class ProManualParams(
-    val autoExposure: Boolean = true,
+    val exposureMode: ExposurePriorityMode = ExposurePriorityMode.AUTO,
     val iso: Int = 200,
     val shutterSpeedNs: Long = 16_666_666L,
     val evCompensation: Int = 0,
     val whiteBalanceKelvin: Int = 5500,
+    val manualWhiteBalance: Boolean = false,
     val manualFocusDistance: Float? = null
-)
+) {
+    val autoExposure: Boolean
+        get() = exposureMode == ExposurePriorityMode.AUTO
+}
 
 data class ColorGradeParams(
     val exposure: Float = 0f,
@@ -160,19 +201,29 @@ data class GalleryMediaItem(
     val mimeType: String,
     val width: Int,
     val height: Int,
-    val isVideo: Boolean
+    val isVideo: Boolean,
+    val durationMs: Long = 0L
 )
 
 data class HardwareCapabilities(
     val hardwareLevelName: String = "Checking...",
+    val activeCameraId: String = "0",
+    val activeLensFocal35mm: Int = 24,
+    val availableLenses: List<CameraLensOption> = emptyList(),
     val supportsMaxSensorMode: Boolean = false,
     val supportsRawDng: Boolean = false,
     val supports10BitLog: Boolean = false,
+    val supports4k60Fps: Boolean = false,
+    val supports1080p60Fps: Boolean = false,
     val supportsManualExposureBracket: Boolean = false,
     val supportsFocusDistanceControl: Boolean = false,
     val supportsHardwareLowLightBoost: Boolean = false,
     val supportsUltraHdrGainmap: Boolean = false,
     val minFocusDistanceDiopters: Float = 0f,
+    val isoRangeMin: Int = 50,
+    val isoRangeMax: Int = 3200,
+    val exposureRangeNsMin: Long = 250_000L,
+    val exposureRangeNsMax: Long = 500_000_000L,
     val maxSensorWidth: Int = 4032,
     val maxSensorHeight: Int = 3024,
     val maxSensorMegapixels: Float = 12f,
@@ -193,6 +244,7 @@ data class CameraUiState(
     val flash: FlashSetting = FlashSetting.OFF,
     val useMaxSensorArea: Boolean = true,
     val isFrontCamera: Boolean = false,
+    val selectedLensId: String? = null,
     val zoomRatio: Float = 1.0f,
     val superResFrameCount: Int = 8,
     val hdrBracketingEnabled: Boolean = true,
@@ -202,13 +254,16 @@ data class CameraUiState(
     val portraitFStop: Float = 2.0f,
     val portraitBokehStyle: BokehStyle = BokehStyle.NATURAL_OPTICAL,
     val videoBitrateMbps: Int = 100,
-    val logVideoEnabled: Boolean = true,
+    val videoDynamicRange: VideoDynamicRange = VideoDynamicRange.LOG,
+    val videoResolution: VideoResolution = VideoResolution.UHD_4K,
+    val videoFps: Int = 30,
     val logToRec709Assist: Boolean = true,
     val isRecordingVideo: Boolean = false,
     val recordingElapsedSec: Int = 0,
     val aiCompositionEnabled: Boolean = false,
     val composition: CompositionMetrics = CompositionMetrics(),
     val showGrid: Boolean = true,
+    val volumeButtonShutterEnabled: Boolean = true,
     val showProDrawer: Boolean = false,
     val showHistogram: Boolean = true,
     val focusPeakingEnabled: Boolean = false,
@@ -228,8 +283,10 @@ data class CameraUiState(
     val lastSavedUri: Uri? = null,
     val capabilities: HardwareCapabilities = HardwareCapabilities()
 ) {
+    val logVideoEnabled: Boolean
+        get() = videoDynamicRange == VideoDynamicRange.LOG
+
     fun toGpuPreviewConfig(): GpuPreviewConfig {
-        // Engage GPU Low-Light Boost shadow lift in NIGHT mode when hardware ISP LLB isn't active
         val gpuBoost = if (mode == CaptureMode.NIGHT && lowLightBoostEnabled && !focusExposure.isLowLightBoostActive) {
             0.65f
         } else if (lowLightBoostEnabled && !focusExposure.isLowLightBoostActive && (focusExposure.liveIso ?: 0) >= 1600) {
@@ -239,7 +296,7 @@ data class CameraUiState(
         }
         return GpuPreviewConfig(
             lutPreset = if (liveLutPreviewEnabled) colorProfile.lutIndex else 0,
-            logToRec709Assist = (mode == CaptureMode.CINEMATIC_VIDEO && logVideoEnabled && logToRec709Assist),
+            logToRec709Assist = (mode == CaptureMode.CINEMATIC_VIDEO && videoDynamicRange == VideoDynamicRange.LOG && logToRec709Assist),
             focusPeakingEnabled = focusPeakingEnabled,
             peakingColor = peakingColor,
             zebrasEnabled = zebrasEnabled,

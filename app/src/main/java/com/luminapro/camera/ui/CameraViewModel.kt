@@ -70,7 +70,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         liveIso = telemetry.iso,
                         liveExposureNs = telemetry.exposureTimeNs,
                         liveFocusDiopter = telemetry.focusDiopter,
-                        isLowLightBoostActive = telemetry.isLowLightBoostActive
+                        isLowLightBoostActive = telemetry.isLowLightBoostActive,
+                        activePhysicalLensId = telemetry.activePhysicalLensId,
+                        activeFocalLength35mm = telemetry.activeFocalLength35mm
                     )
                 )
             }
@@ -79,6 +81,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onSurfaceAvailable(
         surfaceTexture: SurfaceTexture,
+        explicitCameraId: String? = null,
+        initialZoomRatio: Float = 1.0f,
         onGeometryReady: (previewSize: Size, sensorOrientation: Int) -> Unit = { _, _ -> }
     ) {
         activeSurfaceTexture = surfaceTexture
@@ -88,18 +92,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             surfaceTexture = surfaceTexture,
             front = s.isFrontCamera,
             useMaxSensor = s.useMaxSensorArea,
+            explicitCameraId = explicitCameraId,
+            initialZoomRatio = initialZoomRatio,
             onReady = { caps, previewSize, sensorOri ->
                 evSwipeFloatAccumulator = 0f
+                val defaultLens = caps.availableLenses.firstOrNull {
+                    it.cameraId == caps.activeCameraId && abs(it.zoomRatio - initialZoomRatio) < 0.25f
+                } ?: caps.availableLenses.firstOrNull { it.label == "1x" } ?: caps.availableLenses.firstOrNull()
+
                 _uiState.update {
                     it.copy(
                         capabilities = caps,
+                        selectedLensId = defaultLens?.id ?: it.selectedLensId,
+                        zoomRatio = initialZoomRatio.coerceIn(caps.minZoom, caps.maxZoom),
                         focusExposure = it.focusExposure.copy(
                             evMin = caps.evMin,
                             evMax = caps.evMax,
                             evStep = caps.evStep,
                             evIndex = 0,
                             isAeAfLocked = false,
-                            isVisible = false
+                            isVisible = false,
+                            activePhysicalLensId = caps.activeCameraId,
+                            activeFocalLength35mm = caps.activeLensFocal35mm
                         )
                     )
                 }
@@ -129,13 +143,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cycleOutputFormat() {
+        val caps = _uiState.value.capabilities
         val next = when (_uiState.value.outputFormat) {
             OutputFormat.JPEG -> OutputFormat.HEIC
-            OutputFormat.HEIC -> OutputFormat.RAW_DNG
-            OutputFormat.RAW_DNG -> OutputFormat.JPEG
+            OutputFormat.HEIC -> if (caps.supportsRawDng) OutputFormat.RAW_DNG else OutputFormat.JPEG
+            OutputFormat.RAW_DNG -> if (caps.supportsRawDng) OutputFormat.RAW_PLUS_JPEG else OutputFormat.JPEG
+            OutputFormat.RAW_PLUS_JPEG -> OutputFormat.JPEG
         }
         _uiState.update { it.copy(outputFormat = next) }
         showToast("Format: ${next.label}")
+    }
+
+    fun toggleVolumeButtonShutter() {
+        val next = !_uiState.value.volumeButtonShutterEnabled
+        _uiState.update { it.copy(volumeButtonShutterEnabled = next) }
+        showToast(if (next) "Volume Button Shutter ON" else "Volume Button Shutter OFF")
     }
 
     fun cycleColorProfile() {
@@ -159,7 +181,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.useMaxSensorArea
         _uiState.update { it.copy(useMaxSensorArea = next) }
         activeSurfaceTexture?.let { st ->
-            onSurfaceAvailable(st, onPreviewGeometryReady ?: { _, _ -> })
+            onSurfaceAvailable(st, onGeometryReady = onPreviewGeometryReady ?: { _, _ -> })
         }
         val caps = _uiState.value.capabilities
         val label = if (next) {
@@ -206,7 +228,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         activeSurfaceTexture?.let { st ->
-            onSurfaceAvailable(st, onPreviewGeometryReady ?: { _, _ -> })
+            onSurfaceAvailable(st, onGeometryReady = onPreviewGeometryReady ?: { _, _ -> })
         }
     }
 
@@ -215,6 +237,103 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val clamped = zoom.coerceIn(caps.minZoom, caps.maxZoom)
         _uiState.update { it.copy(zoomRatio = clamped) }
         cameraController.updateControls(zoomRatio = clamped)
+    }
+
+    // =========================================================================
+    // PART 6: REAL MULTI-LENS OPTICAL SWITCHING + HYBRID PRO AE + 10-BIT 4K60 VIDEO
+    // =========================================================================
+    fun selectLens(lens: CameraLensOption) {
+        val currentCamId = cameraController.getCurrentCameraId()
+        _uiState.update {
+            it.copy(
+                selectedLensId = lens.id,
+                zoomRatio = lens.zoomRatio
+            )
+        }
+        if (lens.isPhysicalSwitch && lens.cameraId != currentCamId) {
+            val st = activeSurfaceTexture ?: return
+            onSurfaceAvailable(
+                surfaceTexture = st,
+                explicitCameraId = lens.cameraId,
+                initialZoomRatio = lens.zoomRatio,
+                onGeometryReady = onPreviewGeometryReady ?: { _, _ -> }
+            )
+            showToast("Optical Lens: ${lens.lensTag} (${lens.focalLength35mm}mm)")
+        } else {
+            setZoom(lens.zoomRatio)
+            showToast("${lens.lensTag} ${lens.label} (${lens.focalLength35mm}mm)")
+        }
+    }
+
+    fun setExposurePriorityMode(mode: ExposurePriorityMode) {
+        val fe = _uiState.value.focusExposure
+        val current = _uiState.value.manualParams
+        // Seed manual ISO & Shutter from live metered values so switching AUTO -> S/ISO/M has zero brightness jump!
+        val seededIso = fe.liveIso ?: current.iso
+        val seededExp = fe.liveExposureNs ?: current.shutterSpeedNs
+        val updated = current.copy(
+            exposureMode = mode,
+            iso = seededIso,
+            shutterSpeedNs = seededExp
+        )
+        updateManualParams(updated)
+        showToast("Exposure: ${mode.fullLabel}")
+    }
+
+    fun cycleVideoDynamicRange() {
+        val caps = _uiState.value.capabilities
+        val options = buildList {
+            add(VideoDynamicRange.SDR)
+            add(VideoDynamicRange.LOG)
+            if (caps.supports10BitLog) add(VideoDynamicRange.HLG10)
+        }
+        val curIdx = options.indexOf(_uiState.value.videoDynamicRange).coerceAtLeast(0)
+        val next = options[(curIdx + 1) % options.size]
+        _uiState.update { it.copy(videoDynamicRange = next) }
+        if (_uiState.value.mode == CaptureMode.CINEMATIC_VIDEO) {
+            cameraController.updateControls(logToneCurve = (next == VideoDynamicRange.LOG))
+        }
+        val msg = when (next) {
+            VideoDynamicRange.HLG10 -> "10-Bit HLG10 HDR Video ON (HEVC Main10)"
+            VideoDynamicRange.LOG -> "Flat Log Video Curve ON"
+            VideoDynamicRange.SDR -> "Standard Rec.709 Video"
+        }
+        showToast(msg)
+    }
+
+    fun toggleVideoResolution() {
+        val next = if (_uiState.value.videoResolution == VideoResolution.UHD_4K) {
+            VideoResolution.FHD_1080P
+        } else {
+            VideoResolution.UHD_4K
+        }
+        val caps = _uiState.value.capabilities
+        var fps = _uiState.value.videoFps
+        if (fps == 60 && next == VideoResolution.UHD_4K && !caps.supports4k60Fps) {
+            fps = 30
+        }
+        _uiState.update { it.copy(videoResolution = next, videoFps = fps) }
+        showToast("Video: ${next.label} ${fps}fps")
+    }
+
+    fun toggleVideoFps() {
+        val state = _uiState.value
+        val caps = state.capabilities
+        val wants60 = (state.videoFps != 60)
+        if (wants60) {
+            val supported = if (state.videoResolution == VideoResolution.UHD_4K) {
+                caps.supports4k60Fps
+            } else {
+                caps.supports1080p60Fps
+            }
+            if (!supported) {
+                showToast("60fps not supported at ${state.videoResolution.label} on this lens")
+                return
+            }
+        }
+        val nextFps = if (wants60) 60 else 30
+        _uiState.update { it.copy(videoFps = nextFps) }
+        showToast("Video Frame Rate: ${nextFps}fps")
     }
 
     fun setSuperResFrames(count: Int) {
@@ -237,11 +356,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleLogVideo() {
-        val next = !_uiState.value.logVideoEnabled
-        _uiState.update { it.copy(logVideoEnabled = next) }
-        if (_uiState.value.mode == CaptureMode.CINEMATIC_VIDEO) {
-            cameraController.updateControls(logToneCurve = next)
-        }
+        cycleVideoDynamicRange()
     }
 
     fun toggleAiComposition() {
@@ -289,6 +404,34 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onLiveHistogramUpdated(hist: HistogramData) {
         _uiState.update { it.copy(histogram = hist) }
+
+        val state = _uiState.value
+        val expMode = state.manualParams.exposureMode
+        if (!state.isProcessing &&
+            (expMode == ExposurePriorityMode.SHUTTER_PRIORITY || expMode == ExposurePriorityMode.ISO_PRIORITY)
+        ) {
+            // Compute weighted mean luminance (0..1) from the live 64-bin histogram
+            var wSum = 0.0
+            var total = 0.0
+            for (i in hist.luma.indices) {
+                val binVal = hist.luma[i].toDouble()
+                wSum += binVal * ((i + 0.5) / 64.0)
+                total += binVal
+            }
+            if (total > 0.01) {
+                val meanLuma = (wSum / total).toFloat()
+                cameraController.stepHybridAutoExposure(
+                    measuredMeanLuma01 = meanLuma,
+                    evBiasStops = state.focusExposure.evStops
+                ) { newIso, newShutterNs ->
+                    _uiState.update { s ->
+                        s.copy(
+                            manualParams = s.manualParams.copy(iso = newIso, shutterSpeedNs = newShutterNs)
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun toggleProDrawer() {
@@ -327,7 +470,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { s ->
             s.copy(
                 lockedPersonId = null,
-                manualParams = s.manualParams.copy(autoExposure = true, evCompensation = 0, manualFocusDistance = null),
+                manualParams = s.manualParams.copy(exposureMode = ExposurePriorityMode.AUTO, evCompensation = 0, manualFocusDistance = null),
                 focusExposure = s.focusExposure.copy(
                     normalizedX = nx,
                     normalizedY = ny,
@@ -352,7 +495,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { s ->
             s.copy(
                 lockedPersonId = null,
-                manualParams = s.manualParams.copy(autoExposure = true, manualFocusDistance = null),
+                manualParams = s.manualParams.copy(exposureMode = ExposurePriorityMode.AUTO, manualFocusDistance = null),
                 focusExposure = s.focusExposure.copy(
                     normalizedX = nx,
                     normalizedY = ny,
@@ -384,7 +527,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val evChanged = (newEvIndex != fe.evIndex)
         _uiState.update { s ->
             s.copy(
-                manualParams = s.manualParams.copy(autoExposure = true, evCompensation = newEvIndex),
+                manualParams = s.manualParams.copy(evCompensation = newEvIndex),
                 focusExposure = s.focusExposure.copy(
                     normalizedX = reticleX,
                     normalizedY = reticleY,
@@ -533,6 +676,44 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             try {
+                if (state.outputFormat == OutputFormat.RAW_PLUS_JPEG && state.capabilities.supportsRawDng) {
+                    val dual = cameraController.captureRawAndJpegDual(maxJpegDim = 4096)
+                    var savedJpegUri: Uri? = null
+                    var savedRawOk = false
+                    dual.rawBundle?.let { rb ->
+                        try {
+                            savedRawOk = mediaExport.saveRawDng(
+                                rb.characteristics,
+                                rb.result,
+                                rb.image,
+                                rb.exifOrientation
+                            ) != null
+                        } finally {
+                            rb.image.close()
+                        }
+                    }
+                    dual.jpegBitmap?.let { bmp ->
+                        _uiState.update {
+                            it.copy(
+                                processingTitle = "Saving RAW DNG + ${state.colorProfile.label} JPEG...",
+                                processingProgress = 0.78f
+                            )
+                        }
+                        val graded = applyColorProfile(bmp, state.colorProfile)
+                        savedJpegUri = mediaExport.saveBitmap(graded, OutputFormat.JPEG, "LUMINA_DUAL")
+                        if (graded !== bmp) graded.recycle()
+                        bmp.recycle()
+                    }
+                    val msg = when {
+                        savedRawOk && savedJpegUri != null -> "Saved Simultaneous RAW DNG + JPEG"
+                        savedJpegUri != null -> "Saved JPEG (RAW unavailable on this lens)"
+                        savedRawOk -> "Saved True 12-bit RAW DNG"
+                        else -> "Dual capture failed"
+                    }
+                    finishCapture(savedJpegUri, msg)
+                    return@launch
+                }
+
                 if (state.outputFormat == OutputFormat.RAW_DNG && state.capabilities.supportsRawDng) {
                     val bundle = cameraController.captureRawDng()
                     if (bundle != null) {
@@ -1289,7 +1470,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val started = cameraController.startVideoRecording(
                 outputFile = file,
                 bitrateMbps = state.videoBitrateMbps,
-                logEnabled = state.logVideoEnabled,
+                dynamicRange = state.videoDynamicRange,
+                resolution = state.videoResolution,
+                targetFps = state.videoFps,
                 onError = { showToast(it) }
             )
             if (started) {
@@ -1309,7 +1492,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             if (file != null) {
                 viewModelScope.launch(Dispatchers.IO) {
                     val uri = mediaExport.publishVideoToMediaStore(file)
-                    finishCapture(uri, "Saved Cinematic ${if (state.logVideoEnabled) "LOG " else ""}${state.videoBitrateMbps}Mbps Video")
+                    finishCapture(uri, "Saved ${state.videoResolution.label} ${state.videoFps}fps ${state.videoDynamicRange.label} (${state.videoBitrateMbps}Mbps)")
                 }
             }
         }

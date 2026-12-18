@@ -19,11 +19,15 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
+import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaCodecInfo
 import android.media.MediaRecorder
+import java.util.concurrent.Executor
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -31,14 +35,20 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
+import com.luminapro.camera.model.CameraLensOption
+import com.luminapro.camera.model.ExposurePriorityMode
 import com.luminapro.camera.model.FlashSetting
 import com.luminapro.camera.model.FocusStatus
 import com.luminapro.camera.model.HardwareCapabilities
 import com.luminapro.camera.model.ProManualParams
+import com.luminapro.camera.model.VideoDynamicRange
+import com.luminapro.camera.model.VideoResolution
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
@@ -51,13 +61,20 @@ data class RawCaptureBundle(
     val exifOrientation: Int
 )
 
+data class DualRawJpegBundle(
+    val rawBundle: RawCaptureBundle?,
+    val jpegBitmap: Bitmap?
+)
+
 data class LiveHardwareTelemetry(
     val focusStatus: FocusStatus,
     val iso: Int?,
     val exposureTimeNs: Long?,
     val aeLocked: Boolean,
     val focusDiopter: Float? = null,
-    val isLowLightBoostActive: Boolean = false
+    val isLowLightBoostActive: Boolean = false,
+    val activePhysicalLensId: String? = null,
+    val activeFocalLength35mm: Int? = null
 )
 
 data class Portrait8FrameCaptureResult(
@@ -90,6 +107,10 @@ class ProCamera2Controller(private val context: Context) {
     private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
     private var currentCharacteristics: CameraCharacteristics? = null
+    private var currentCameraId: String = "0"
+    private var currentActiveFocal35mm: Int = 24
+    private val physicalFocal35mmMap = mutableMapOf<String, Int>()
+    private var activeVideoFpsRange: Range<Int>? = null
     private var previewSurface: Surface? = null
     private var currentPreviewSize: Size = Size(1920, 1080)
 
@@ -175,6 +196,11 @@ class ProCamera2Controller(private val context: Context) {
                         CameraMetadata.CONTROL_LOW_LIGHT_BOOST_STATE_ACTIVE
                 } else false
 
+                val activePhysId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                } else null
+                val activeFocal35 = activePhysId?.let { physicalFocal35mmMap[it] } ?: currentActiveFocal35mm
+
                 onLiveTelemetry?.invoke(
                     LiveHardwareTelemetry(
                         focusStatus = status,
@@ -182,7 +208,9 @@ class ProCamera2Controller(private val context: Context) {
                         exposureTimeNs = expNs,
                         aeLocked = aeLocked,
                         focusDiopter = focusDiopter,
-                        isLowLightBoostActive = llbActive
+                        isLowLightBoostActive = llbActive,
+                        activePhysicalLensId = activePhysId ?: currentCameraId,
+                        activeFocalLength35mm = activeFocal35
                     )
                 )
             }
@@ -245,8 +273,242 @@ class ProCamera2Controller(private val context: Context) {
         } ?: matchingIds.first()
     }
 
-    fun inspectCapabilities(front: Boolean): HardwareCapabilities {
-        val id = selectCameraId(front) ?: return HardwareCapabilities()
+    fun getCurrentCameraId(): String = currentCameraId
+
+    private fun compute35mmEquivalentFocal(chars: CameraCharacteristics): Int {
+        val focalMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            ?.firstOrNull()?.takeIf { it > 0.1f } ?: return 24
+        val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return 24
+        val diagMm = hypot(sensorSize.width.toDouble(), sensorSize.height.toDouble()).toFloat()
+        if (diagMm <= 0.5f) return 24
+        // 35mm full-frame diagonal is 43.2666mm
+        return (focalMm * (43.2666f / diagMm)).roundToInt().coerceIn(10, 400)
+    }
+
+    /**
+     * Discovers all real optical lenses (Ultrawide, Main Wide, Telephoto) for the selected facing.
+     * Supports BOTH:
+     *  1) Android Logical Multi-Camera devices (seamless optical handoff via CONTROL_ZOOM_RATIO)
+     *  2) Devices exposing standalone physical camera IDs (switches physical Camera2 sensor directly!)
+     */
+    fun discoverLenses(front: Boolean): List<CameraLensOption> {
+        val targetFacing = if (front) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val matchingIds = cameraManager.cameraIdList.filter { id ->
+            try {
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } catch (_: Exception) {
+                false
+            }
+        }
+        if (matchingIds.isEmpty()) return emptyList()
+
+        val primaryId = selectCameraId(front) ?: matchingIds.first()
+        val primaryChars = cameraManager.getCameraCharacteristics(primaryId)
+        val primaryFocal35 = compute35mmEquivalentFocal(primaryChars)
+        val primaryZoomRange: Range<Float> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            primaryChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 8f)
+        } else {
+            val maxD = primaryChars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f
+            Range(1f, maxD)
+        }
+
+        val options = mutableListOf<CameraLensOption>()
+
+        // Populate physical focal map for live active-lens telemetry
+        physicalFocal35mmMap.clear()
+        physicalFocal35mmMap[primaryId] = primaryFocal35
+
+        // 1. Check logical physical sub-cameras first (for logical multi-camera phones like Pixel/Samsung/Xiaomi)
+        val physSubIds = primaryChars.physicalCameraIds
+        val logicalPhysicalFocals = mutableListOf<Pair<String, Int>>()
+        for (pid in physSubIds) {
+            try {
+                val pChars = cameraManager.getCameraCharacteristics(pid)
+                val eq35 = compute35mmEquivalentFocal(pChars)
+                physicalFocal35mmMap[pid] = eq35
+                logicalPhysicalFocals.add(pid to eq35)
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2. Also inspect standalone camera IDs in cameraIdList (for OEMs that expose UW/Tele as separate IDs!)
+        val standaloneSensors = mutableListOf<Pair<String, Int>>()
+        for (cid in matchingIds) {
+            try {
+                val cChars = cameraManager.getCameraCharacteristics(cid)
+                // Skip non-standard depth/mono-only cameras that cannot output JPEG
+                val map = cChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val hasJpeg = map?.getOutputSizes(ImageFormat.JPEG)?.isNotEmpty() == true
+                if (!hasJpeg) continue
+                val eq35 = compute35mmEquivalentFocal(cChars)
+                physicalFocal35mmMap[cid] = eq35
+                standaloneSensors.add(cid to eq35)
+            } catch (_: Exception) {
+            }
+        }
+
+        // Helper to avoid adding duplicate zoom ratios too close to each other
+        fun addUniqueOption(opt: CameraLensOption) {
+            val duplicate = options.any { abs(it.zoomRatio - opt.zoomRatio) < 0.18f && it.cameraId == opt.cameraId } ||
+                options.any { it.label == opt.label }
+            if (!duplicate) options.add(opt)
+        }
+
+        // A) Ultrawide lens (< 20mm eq or minZoom <= 0.72)
+        val standaloneUw = standaloneSensors.firstOrNull { it.first != primaryId && it.second in 10..19 }
+        if (primaryZoomRange.lower <= 0.72f) {
+            val uwRatio = if (primaryZoomRange.lower <= 0.56f) 0.5f else 0.6f
+            val uwFocal = logicalPhysicalFocals.minByOrNull { it.second }?.second?.takeIf { it < 20 } ?: 13
+            addUniqueOption(
+                CameraLensOption(
+                    id = "logical_${primaryId}_uw",
+                    cameraId = primaryId,
+                    label = if (uwRatio <= 0.55f) ".5x" else ".6x",
+                    lensTag = "UW",
+                    focalLength35mm = uwFocal,
+                    zoomRatio = uwRatio.coerceAtLeast(primaryZoomRange.lower),
+                    isPhysicalSwitch = false
+                )
+            )
+        } else if (standaloneUw != null && !front) {
+            addUniqueOption(
+                CameraLensOption(
+                    id = "phys_${standaloneUw.first}_uw",
+                    cameraId = standaloneUw.first,
+                    label = ".5x",
+                    lensTag = "UW",
+                    focalLength35mm = standaloneUw.second,
+                    zoomRatio = 1.0f,
+                    isPhysicalSwitch = true
+                )
+            )
+        }
+
+        // B) Primary Main Wide Lens (1x)
+        addUniqueOption(
+            CameraLensOption(
+                id = "main_$primaryId",
+                cameraId = primaryId,
+                label = "1x",
+                lensTag = if (front) "SELFIE" else "MAIN",
+                focalLength35mm = primaryFocal35,
+                zoomRatio = 1.0f,
+                isPhysicalSwitch = true
+            )
+        )
+
+        // C) 2x In-Sensor / Optical Portrait Crop (standard across iPhone 15/16 Pro & Xiaomi 14/15)
+        if (!front && primaryZoomRange.upper >= 2.0f) {
+            addUniqueOption(
+                CameraLensOption(
+                    id = "logical_${primaryId}_2x",
+                    cameraId = primaryId,
+                    label = "2x",
+                    lensTag = "2X",
+                    focalLength35mm = primaryFocal35 * 2,
+                    zoomRatio = 2.0f,
+                    isPhysicalSwitch = false
+                )
+            )
+        }
+
+        // D) Physical Telephoto Sensors (Standalone OR Logical Multi-Camera Telephoto)
+        if (!front) {
+            val standaloneTeles = standaloneSensors
+                .filter { it.first != primaryId && it.second >= (primaryFocal35 * 1.9f).toInt() }
+                .sortedBy { it.second }
+
+            if (standaloneTeles.isNotEmpty()) {
+                for ((teleId, teleFocal) in standaloneTeles.take(2)) {
+                    val ratioInt = (teleFocal.toFloat() / primaryFocal35.toFloat().coerceAtLeast(18f)).roundToInt().coerceIn(2, 10)
+                    addUniqueOption(
+                        CameraLensOption(
+                            id = "phys_${teleId}_${ratioInt}x",
+                            cameraId = teleId,
+                            label = "${ratioInt}x",
+                            lensTag = "TELE",
+                            focalLength35mm = teleFocal,
+                            zoomRatio = 1.0f,
+                            isPhysicalSwitch = true
+                        )
+                    )
+                }
+            } else {
+                // Check logical physical telephoto sub-lenses or add optical zoom presets up to maxZoom
+                val logicalTele = logicalPhysicalFocals
+                    .filter { it.second >= (primaryFocal35 * 2.2f).toInt() }
+                    .sortedBy { it.second }
+
+                for ((_, teleFocal) in logicalTele.take(2)) {
+                    val ratioFloat = (teleFocal.toFloat() / primaryFocal35.toFloat().coerceAtLeast(18f))
+                    val ratioInt = ratioFloat.roundToInt().coerceIn(3, 10)
+                    if (ratioInt.toFloat() <= primaryZoomRange.upper) {
+                        addUniqueOption(
+                            CameraLensOption(
+                                id = "logical_${primaryId}_${ratioInt}x",
+                                cameraId = primaryId,
+                                label = "${ratioInt}x",
+                                lensTag = "TELE",
+                                focalLength35mm = teleFocal,
+                                zoomRatio = ratioInt.toFloat(),
+                                isPhysicalSwitch = false
+                            )
+                        )
+                    }
+                }
+                if (options.none { it.zoomRatio >= 3.0f } && primaryZoomRange.upper >= 3.0f) {
+                    addUniqueOption(
+                        CameraLensOption(
+                            id = "logical_${primaryId}_3x",
+                            cameraId = primaryId,
+                            label = "3x",
+                            lensTag = "TELE",
+                            focalLength35mm = primaryFocal35 * 3,
+                            zoomRatio = 3.0f,
+                            isPhysicalSwitch = false
+                        )
+                    )
+                }
+                if (options.none { it.zoomRatio >= 5.0f } && primaryZoomRange.upper >= 5.0f) {
+                    addUniqueOption(
+                        CameraLensOption(
+                            id = "logical_${primaryId}_5x",
+                            cameraId = primaryId,
+                            label = "5x",
+                            lensTag = "TELE",
+                            focalLength35mm = primaryFocal35 * 5,
+                            zoomRatio = 5.0f,
+                            isPhysicalSwitch = false
+                        )
+                    )
+                }
+            }
+        }
+
+        return options.sortedBy { it.focalLength35mm }
+    }
+
+    private fun supportsVideoFps(chars: CameraCharacteristics, width: Int, height: Int, targetFps: Int): Boolean {
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return (targetFps <= 30)
+        val hasFpsRange = fpsRanges.any { it.upper >= targetFps }
+        if (!hasFpsRange) return false
+
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return (targetFps <= 30)
+        val videoSizes = map.getOutputSizes(MediaRecorder::class.java) ?: return false
+        val exactSize = videoSizes.firstOrNull { it.width == width && it.height == height } ?: return false
+        val minDurationNs = map.getOutputMinFrameDuration(MediaRecorder::class.java, exactSize)
+        if (minDurationNs <= 0L) return true
+        val maxSupportedFps = 1_000_000_000.0 / minDurationNs.toDouble()
+        return maxSupportedFps >= (targetFps - 2.0)
+    }
+
+    fun inspectCapabilities(front: Boolean, explicitCameraId: String? = null): HardwareCapabilities {
+        val id = explicitCameraId ?: selectCameraId(front) ?: return HardwareCapabilities()
         val chars = cameraManager.getCameraCharacteristics(id)
         val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
         val levelName = when (hwLevel) {
@@ -258,9 +520,10 @@ class ProCamera2Controller(private val context: Context) {
 
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
         val supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val supportsManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) &&
-            chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) != null &&
-            chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) != null
+            expRange != null && isoRange != null
 
         val supportsUltraHiResCap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)
@@ -298,16 +561,28 @@ class ProCamera2Controller(private val context: Context) {
         } else false
         val supportsUltraHdr = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
 
+        val lenses = discoverLenses(front)
+        val activeFocal35 = compute35mmEquivalentFocal(chars)
+
         return HardwareCapabilities(
             hardwareLevelName = levelName,
+            activeCameraId = id,
+            activeLensFocal35mm = activeFocal35,
+            availableLenses = lenses,
             supportsMaxSensorMode = hasDistinctMaxRes || maxMp >= 24f,
             supportsRawDng = supportsRaw,
             supports10BitLog = supports10Bit,
+            supports4k60Fps = supportsVideoFps(chars, 3840, 2160, 60),
+            supports1080p60Fps = supportsVideoFps(chars, 1920, 1080, 60),
             supportsManualExposureBracket = supportsManualSensor,
             supportsFocusDistanceControl = supportsFocusControl,
             supportsHardwareLowLightBoost = supportsHwLowLightBoost,
             supportsUltraHdrGainmap = supportsUltraHdr,
             minFocusDistanceDiopters = minFocusDiopters,
+            isoRangeMin = isoRange?.lower ?: 50,
+            isoRangeMax = isoRange?.upper ?: 3200,
+            exposureRangeNsMin = expRange?.lower ?: 250_000L,
+            exposureRangeNsMax = expRange?.upper ?: 500_000_000L,
             maxSensorWidth = maxSize.width,
             maxSensorHeight = maxSize.height,
             maxSensorMegapixels = maxMp,
@@ -327,6 +602,8 @@ class ProCamera2Controller(private val context: Context) {
         surfaceTexture: SurfaceTexture,
         front: Boolean,
         useMaxSensor: Boolean,
+        explicitCameraId: String? = null,
+        initialZoomRatio: Float = 1.0f,
         onReady: (HardwareCapabilities, Size, Int) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -334,15 +611,18 @@ class ProCamera2Controller(private val context: Context) {
         startBackgroundThread()
         isFront = front
         currentUseMaxSensor = useMaxSensor
+        currentZoomRatio = initialZoomRatio
         resetFocusLockStateInternal()
 
-        val camId = selectCameraId(front)
+        val camId = explicitCameraId ?: selectCameraId(front)
         if (camId == null) {
             onError("No camera sensor detected")
             return
         }
+        currentCameraId = camId
         val chars = cameraManager.getCameraCharacteristics(camId)
         currentCharacteristics = chars
+        currentActiveFocal35mm = compute35mmEquivalentFocal(chars)
 
         val previewSize = choosePreviewSize(chars)
         currentPreviewSize = previewSize
@@ -352,8 +632,6 @@ class ProCamera2Controller(private val context: Context) {
         val stdStillSize = getLargestJpegSize(chars, useMaxSensor = false)
         jpegReader = ImageReader.newInstance(stdStillSize.width, stdStillSize.height, ImageFormat.JPEG, 4)
 
-        // If Android 12+ sensor exposes a true unbinned 50MP/64MP/108MP/200MP JPEG stream,
-        // attach a dedicated max-res ImageReader so we can fire full-sensor bursts!
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
         activeMaxResEnabled = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -387,7 +665,7 @@ class ProCamera2Controller(private val context: Context) {
                     cameraDevice = device
                     createPreviewSession(includeMaxResReader = activeMaxResEnabled, onError = onError)
                     val sensorOri = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                    onReady(inspectCapabilities(front), previewSize, sensorOri)
+                    onReady(inspectCapabilities(front, camId), previewSize, sensorOri)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -645,7 +923,7 @@ class ProCamera2Controller(private val context: Context) {
             val clamped = evIndex.coerceIn(evRange.lower, evRange.upper)
 
             currentEvIndex = clamped
-            currentManualParams = currentManualParams.copy(autoExposure = true, evCompensation = clamped)
+            currentManualParams = currentManualParams.copy(exposureMode = ExposurePriorityMode.AUTO, evCompensation = clamped)
             isActivelyDraggingEv = isActivelyDragging
             cancelDelayedAeLock()
 
@@ -741,6 +1019,66 @@ class ProCamera2Controller(private val context: Context) {
         try {
             session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, bgHandler)
         } catch (_: Exception) {
+        }
+    }
+
+
+    // =========================================================================
+    // PART 6: HYBRID PRO EXPOSURE (SHUTTER-PRIORITY S & ISO-PRIORITY ISO)
+    // Closed-loop hardware metering using live GPU FBO luminance so you can lock
+    // ONLY Shutter Speed (while ISO adapts) or ONLY ISO (while Shutter adapts)!
+    // =========================================================================
+    fun stepHybridAutoExposure(
+        measuredMeanLuma01: Float,
+        evBiasStops: Float,
+        onAdjusted: (newIso: Int, newShutterNs: Long) -> Unit
+    ) {
+        val mode = currentManualParams.exposureMode
+        if (mode != ExposurePriorityMode.SHUTTER_PRIORITY && mode != ExposurePriorityMode.ISO_PRIORITY) return
+
+        val chars = currentCharacteristics ?: return
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return
+        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return
+
+        // Target midtone luminance shifted smoothly by user's EV compensation
+        val targetLuma = (0.44f * 2.0.pow((evBiasStops * 0.42).toDouble()).toFloat()).coerceIn(0.14f, 0.78f)
+        val safeLuma = measuredMeanLuma01.coerceIn(0.03f, 0.98f)
+        val errorRatio = targetLuma / safeLuma
+
+        // Deadband (±6%) prevents visible hunting/oscillation
+        if (abs(errorRatio - 1.0f) < 0.06f) return
+
+        // Smooth proportional damping step
+        val dampedFactor = 1.0 + ((errorRatio.toDouble().coerceIn(0.55, 1.85) - 1.0) * 0.44)
+
+        var newIso = currentManualParams.iso
+        var newShutterNs = currentManualParams.shutterSpeedNs
+
+        if (mode == ExposurePriorityMode.SHUTTER_PRIORITY) {
+            // Keep Shutter Speed strictly locked; adjust hardware ISO smoothly
+            newIso = (newIso.toDouble() * dampedFactor).roundToInt()
+                .coerceIn(isoRange.lower, minOf(isoRange.upper, 6400))
+        } else {
+            // Keep ISO strictly locked; adjust hardware Shutter Speed smoothly (up to 1/4s handheld ceiling)
+            val maxSafeExp = minOf(expRange.upper, 250_000_000L)
+            newShutterNs = (newShutterNs.toDouble() * dampedFactor).toLong()
+                .coerceIn(expRange.lower, maxSafeExp)
+        }
+
+        if (newIso == currentManualParams.iso && newShutterNs == currentManualParams.shutterSpeedNs) return
+
+        currentManualParams = currentManualParams.copy(iso = newIso, shutterSpeedNs = newShutterNs)
+        onAdjusted(newIso, newShutterNs)
+
+        val handler = bgHandler ?: return
+        handler.post {
+            val builder = previewBuilder ?: return@post
+            val session = captureSession ?: return@post
+            applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+            try {
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -855,7 +1193,9 @@ class ProCamera2Controller(private val context: Context) {
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
         }
 
-        if (!currentManualParams.autoExposure) {
+        val useManualWb = currentManualParams.manualWhiteBalance ||
+            currentManualParams.exposureMode == ExposurePriorityMode.MANUAL
+        if (useManualWb) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             builder.set(
@@ -864,6 +1204,11 @@ class ProCamera2Controller(private val context: Context) {
             )
         } else {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        }
+
+        // Apply target FPS range during 4K60 / 1080p60 video recording
+        if (isVideo && activeVideoFpsRange != null) {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activeVideoFpsRange!!)
         }
 
         if (currentLogToneCurve) {
@@ -1570,28 +1915,139 @@ class ProCamera2Controller(private val context: Context) {
         return RawCaptureBundle(rawImg, result, chars, exifOri)
     }
 
+
+    // =========================================================================
+    // PART 7: SIMULTANEOUS RAW (12-BIT DNG) + FULL-RES JPEG DUAL CAPTURE
+    // Fires a single Camera2 CaptureRequest targeting BOTH rawReader & jpegReader
+    // so both files come from the exact same sensor exposure!
+    // =========================================================================
+    suspend fun captureRawAndJpegDual(maxJpegDim: Int = 4096): DualRawJpegBundle {
+        val device = cameraDevice ?: return DualRawJpegBundle(null, null)
+        val session = captureSession ?: return DualRawJpegBundle(null, null)
+        val jReader = jpegReader ?: return DualRawJpegBundle(null, null)
+        val rReader = rawReader
+        val chars = currentCharacteristics ?: return DualRawJpegBundle(null, null)
+        val handler = bgHandler ?: return DualRawJpegBundle(null, null)
+
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val exifOri = when (sensorOrientation) {
+            90 -> ExifInterface.ORIENTATION_ROTATE_90
+            180 -> ExifInterface.ORIENTATION_ROTATE_180
+            270 -> ExifInterface.ORIENTATION_ROTATE_270
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
+
+        val jpegDeferred = CompletableDeferred<Bitmap?>()
+        val rawDeferred = CompletableDeferred<Image?>()
+        val resultDeferred = CompletableDeferred<TotalCaptureResult?>()
+
+        jReader.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage()
+            if (img != null) {
+                try {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    jpegDeferred.complete(decodeScaledAndRotated(bytes, maxJpegDim, sensorOrientation, isFront))
+                } catch (_: Exception) {
+                    jpegDeferred.complete(null)
+                } finally {
+                    img.close()
+                }
+            }
+        }, handler)
+
+        if (rReader != null) {
+            rReader.setOnImageAvailableListener({ r ->
+                rawDeferred.complete(r.acquireLatestImage())
+            }, handler)
+        } else {
+            rawDeferred.complete(null)
+        }
+
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(jReader.surface)
+            if (rReader != null) addTarget(rReader.surface)
+            applyActiveControlsToBuilder(this, isVideo = false)
+            set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+            if (rReader != null) {
+                set(
+                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                    CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                )
+            }
+        }
+
+        try {
+            session.capture(
+                builder.build(),
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        resultDeferred.complete(result)
+                    }
+                },
+                handler
+            )
+        } catch (_: Exception) {
+            return DualRawJpegBundle(null, null)
+        }
+
+        val jpegBmp = withTimeoutOrNull(4000L) { jpegDeferred.await() }
+        val rawImg = withTimeoutOrNull(4000L) { rawDeferred.await() }
+        val totalRes = withTimeoutOrNull(2000L) { resultDeferred.await() }
+
+        val rawBundle = if (rawImg != null && totalRes != null) {
+            RawCaptureBundle(rawImg, totalRes, chars, exifOri)
+        } else {
+            rawImg?.close()
+            null
+        }
+        return DualRawJpegBundle(rawBundle, jpegBmp)
+    }
+
+    // =========================================================================
+    // PART 6: TRUE 10-BIT HLG10 HDR + 4K 60FPS VIDEO RECORDING ENGINE
+    // Uses Camera2 SessionConfiguration + OutputConfiguration.dynamicRangeProfile
+    // (DynamicRangeProfiles.HLG10) & HEVC Main10 on Android 13+, with automatic
+    // graceful fallback to 8-bit HEVC if an OEM HAL rejects HLG10 streams.
+    // =========================================================================
     @Suppress("DEPRECATION")
     fun startVideoRecording(
         outputFile: File,
         bitrateMbps: Int,
-        logEnabled: Boolean,
+        dynamicRange: VideoDynamicRange,
+        resolution: VideoResolution,
+        targetFps: Int,
         onError: (String) -> Unit
     ): Boolean {
         val device = cameraDevice ?: return false
         val pSurface = previewSurface ?: return false
         val chars = currentCharacteristics ?: return false
+        val handler = bgHandler ?: return false
 
-        currentLogToneCurve = logEnabled
+        val wantsHlg10 = (dynamicRange == VideoDynamicRange.HLG10) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                ?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+
+        // Only apply custom 8-bit flat Log tone curve when in LOG mode (NOT HLG10 native HDR!)
+        currentLogToneCurve = (dynamicRange == VideoDynamicRange.LOG)
         currentVideoFile = outputFile
+
+        val chosenSize = chooseVideoSizeForTarget(chars, resolution)
+        val chosenFps = if (targetFps >= 60 && supportsVideoFps(chars, chosenSize.width, chosenSize.height, 60)) 60 else 30
+        activeVideoFpsRange = chooseBestFpsRange(chars, chosenFps)
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
         } else {
             MediaRecorder()
         }
-
-        val videoSize = chooseVideoSize(chars)
-        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
         return try {
             recorder.apply {
@@ -1600,9 +2056,25 @@ class ProCamera2Controller(private val context: Context) {
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setOutputFile(outputFile.absolutePath)
                 setVideoEncodingBitRate(bitrateMbps.coerceIn(15, 200) * 1_000_000)
-                setVideoFrameRate(30)
-                setVideoSize(videoSize.width, videoSize.height)
+                setVideoFrameRate(chosenFps)
+                setVideoSize(chosenSize.width, chosenSize.height)
                 setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
+                if (wantsHlg10) {
+                    try {
+                        setVideoEncodingProfileLevel(
+                            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                            MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+                        )
+                    } catch (_: Exception) {
+                        try {
+                            setVideoEncodingProfileLevel(
+                                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                                MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5
+                            )
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 setAudioEncodingBitRate(192_000)
                 setAudioSamplingRate(48_000)
@@ -1619,32 +2091,97 @@ class ProCamera2Controller(private val context: Context) {
             previewBuilder = builder
             applyActiveControlsToBuilder(builder, isVideo = true)
 
-            device.createCaptureSession(
-                listOf(pSurface, recordSurface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        captureSession = session
-                        try {
-                            session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, bgHandler)
-                            recorder.start()
-                        } catch (e: Exception) {
-                            onError("Video start failed: ${e.message}")
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onError("Video session configuration failed")
-                    }
-                },
-                bgHandler
+            createVideoCaptureSession(
+                device = device,
+                chars = chars,
+                previewSurface = pSurface,
+                recordSurface = recordSurface,
+                useHlg10 = wantsHlg10,
+                builder = builder,
+                recorder = recorder,
+                handler = handler,
+                onError = onError
             )
             true
         } catch (e: Exception) {
             onError("MediaRecorder setup failed: ${e.message}")
             recorder.release()
             mediaRecorder = null
+            activeVideoFpsRange = null
             false
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createVideoCaptureSession(
+        device: CameraDevice,
+        chars: CameraCharacteristics,
+        previewSurface: Surface,
+        recordSurface: Surface,
+        useHlg10: Boolean,
+        builder: CaptureRequest.Builder,
+        recorder: MediaRecorder,
+        handler: Handler,
+        onError: (String) -> Unit
+    ) {
+        val stateCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                captureSession = session
+                try {
+                    session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+                    recorder.start()
+                } catch (e: Exception) {
+                    onError("Video start failed: ${e.message}")
+                }
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (useHlg10) {
+                    // Graceful fallback to standard 8-bit HEVC session if HAL refuses HLG10 combination
+                    createVideoCaptureSession(
+                        device = device,
+                        chars = chars,
+                        previewSurface = previewSurface,
+                        recordSurface = recordSurface,
+                        useHlg10 = false,
+                        builder = builder,
+                        recorder = recorder,
+                        handler = handler,
+                        onError = onError
+                    )
+                } else {
+                    onError("Video session configuration failed")
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && useHlg10) {
+            try {
+                val previewOut = OutputConfiguration(previewSurface)
+                val recordOut = OutputConfiguration(recordSurface).apply {
+                    dynamicRangeProfile = DynamicRangeProfiles.HLG10
+                }
+                val profiles = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                val constraints = profiles?.getProfileCaptureRequestConstraints(DynamicRangeProfiles.HLG10)
+                // If HAL doesn't allow mixing STANDARD preview + HLG10 record, set preview HLG10 too
+                if (constraints != null && !constraints.contains(DynamicRangeProfiles.STANDARD)) {
+                    previewOut.dynamicRangeProfile = DynamicRangeProfiles.HLG10
+                }
+                val executor = Executor { cmd -> handler.post(cmd) }
+                val sessionConfig = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    listOf(previewOut, recordOut),
+                    executor,
+                    stateCallback
+                )
+                device.createCaptureSession(sessionConfig)
+                return
+            } catch (_: Exception) {
+                // Fall through to standard session creation below
+            }
+        }
+
+        device.createCaptureSession(listOf(previewSurface, recordSurface), stateCallback, handler)
     }
 
     fun stopVideoRecording(onError: (String) -> Unit): File? {
@@ -1658,8 +2195,28 @@ class ProCamera2Controller(private val context: Context) {
             mediaRecorder = null
         }
         currentLogToneCurve = false
+        activeVideoFpsRange = null
         createPreviewSession(includeMaxResReader = activeMaxResEnabled, onError = onError)
         return file
+    }
+
+    private fun chooseVideoSizeForTarget(chars: CameraCharacteristics, resolution: VideoResolution): Size {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return Size(1920, 1080)
+        val sizes = map.getOutputSizes(MediaRecorder::class.java) ?: return Size(1920, 1080)
+        return sizes.firstOrNull { it.width == resolution.width && it.height == resolution.height }
+            ?: sizes.firstOrNull { it.width == 3840 && it.height == 2160 }
+            ?: sizes.firstOrNull { it.width == 1920 && it.height == 1080 }
+            ?: sizes.maxByOrNull { it.width * it.height }
+            ?: Size(1920, 1080)
+    }
+
+    private fun chooseBestFpsRange(chars: CameraCharacteristics, targetFps: Int): Range<Int> {
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: return Range(targetFps, targetFps)
+        return ranges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+            ?: ranges.filter { it.upper >= targetFps }.maxByOrNull { it.lower }
+            ?: ranges.firstOrNull { it.upper == 30 }
+            ?: Range(30, 30)
     }
 
     fun closeCamera() {

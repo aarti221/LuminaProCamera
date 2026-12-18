@@ -75,7 +75,7 @@ fun CameraScreen(
         state.colorProfile,
         state.liveLutPreviewEnabled,
         state.mode,
-        state.logVideoEnabled,
+        state.videoDynamicRange,
         state.logToRec709Assist,
         state.focusPeakingEnabled,
         state.peakingColor,
@@ -98,11 +98,7 @@ fun CameraScreen(
         gpuViewRef?.setAnalysisEnabled(needsAiFrames)
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> gpuViewRef?.onResume()
@@ -235,9 +231,9 @@ fun CameraScreen(
                 factory = { ctx ->
                     ProGpuViewfinderView(ctx).apply {
                         renderer.onSurfaceTextureReady = { st ->
-                            viewModel.onSurfaceAvailable(st) { previewSize, sensorOri ->
+                            viewModel.onSurfaceAvailable(st, onGeometryReady = { previewSize, sensorOri ->
                                 updateStreamGeometry(previewSize, sensorOri)
-                            }
+                            })
                         }
                         renderer.onHistogramReady = { hist ->
                             viewModel.onLiveHistogramUpdated(hist)
@@ -522,8 +518,9 @@ fun CameraScreen(
                         .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp))
                         .padding(horizontal = 9.dp, vertical = 5.dp)
                 ) {
+                    val focalLabel = fe.activeFocalLength35mm?.let { "${it}mm" } ?: "${state.capabilities.activeLensFocal35mm}mm"
                     Text(
-                        text = "$isoLabel • $shutterLabel • ${String.format("%+.1fEV", fe.evStops)}",
+                        text = "$focalLabel • $isoLabel • $shutterLabel • ${String.format("%+.1fEV", fe.evStops)}",
                         color = Color.White.copy(alpha = 0.88f),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Medium
@@ -567,7 +564,7 @@ fun CameraScreen(
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = String.format("REC %02d:%02d • %dMbps", mins, secs, state.videoBitrateMbps),
+                            text = String.format("REC %02d:%02d • %s%d %s • %dM", mins, secs, state.videoResolution.label, state.videoFps, state.videoDynamicRange.label, state.videoBitrateMbps),
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -790,32 +787,55 @@ fun CameraScreen(
                     }
                 }
                 CaptureMode.CINEMATIC_VIDEO -> {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        PillToggle(
-                            label = if (state.logVideoEnabled) "LOG ON" else "LOG OFF",
-                            active = state.logVideoEnabled,
-                            accent = AppleGold,
-                            onClick = { viewModel.toggleLogVideo() }
-                        )
-                        if (state.logVideoEnabled) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             PillToggle(
-                                label = if (state.logToRec709Assist) "709 VIEW" else "FLAT LOG",
-                                active = state.logToRec709Assist,
+                                label = state.videoResolution.label,
+                                active = state.videoResolution == VideoResolution.UHD_4K,
+                                accent = AppleGold,
+                                onClick = { viewModel.toggleVideoResolution() }
+                            )
+                            PillToggle(
+                                label = "${state.videoFps}FPS",
+                                active = state.videoFps == 60,
                                 accent = MintOptimal,
-                                onClick = { viewModel.toggleLogToRec709Assist() }
+                                onClick = { viewModel.toggleVideoFps() }
                             )
-                        }
-                        listOf(35, 80, 150, 200).forEach { mbps ->
                             PillToggle(
-                                label = "${mbps}M",
-                                active = state.videoBitrateMbps == mbps,
-                                accent = LeicaRed,
-                                onClick = { viewModel.setVideoBitrate(mbps) }
+                                label = state.videoDynamicRange.label,
+                                active = state.videoDynamicRange != VideoDynamicRange.SDR,
+                                accent = if (state.videoDynamicRange == VideoDynamicRange.HLG10) MintOptimal else AppleGold,
+                                onClick = { viewModel.cycleVideoDynamicRange() }
                             )
+                            if (state.videoDynamicRange == VideoDynamicRange.LOG) {
+                                PillToggle(
+                                    label = if (state.logToRec709Assist) "709 VIEW" else "FLAT LOG",
+                                    active = state.logToRec709Assist,
+                                    accent = MintOptimal,
+                                    onClick = { viewModel.toggleLogToRec709Assist() }
+                                )
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("BITRATE:", color = Color.White.copy(alpha = 0.65f), fontSize = 10.sp)
+                            listOf(35, 80, 150, 200).forEach { mbps ->
+                                PillToggle(
+                                    label = "${mbps}M",
+                                    active = state.videoBitrateMbps == mbps,
+                                    accent = LeicaRed,
+                                    onClick = { viewModel.setVideoBitrate(mbps) }
+                                )
+                            }
                         }
                     }
                 }
@@ -825,41 +845,63 @@ fun CameraScreen(
             AnimatedVisibility(visible = state.showProDrawer || state.mode == CaptureMode.PRO) {
                 ProManualControlsBar(
                     params = state.manualParams,
-                    evMin = state.capabilities.evMin,
-                    evMax = state.capabilities.evMax,
-                    supportsManualFocus = state.capabilities.supportsFocusDistanceControl,
-                    minFocusDiopters = state.capabilities.minFocusDistanceDiopters,
+                    caps = state.capabilities,
+                    onSelectExposureMode = { viewModel.setExposurePriorityMode(it) },
                     onUpdate = { viewModel.updateManualParams(it) }
                 )
             }
 
+            // Part 6: Multi-Lens Optical Selector (Switches real UW / Main / Tele sensors!)
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0x8814171F))
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Color(0x9914171F))
+                    .border(1.dp, SubtleBorder, RoundedCornerShape(22.dp))
                     .padding(horizontal = 6.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                val presets = listOf(0.5f, 1.0f, 2.0f, 3.0f, 5.0f).filter {
-                    it >= state.capabilities.minZoom - 0.1f && it <= state.capabilities.maxZoom + 0.1f
-                }.ifEmpty { listOf(1.0f, 2.0f) }
-
-                presets.forEach { z ->
-                    val selected = abs(state.zoomRatio - z) < 0.25f
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(if (selected) AppleGold else Color.Transparent)
-                            .clickable { viewModel.setZoom(z) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (z < 1f) ".5" else "${z.toInt()}x",
-                            color = if (selected) Color.Black else Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                val lenses = state.capabilities.availableLenses
+                if (lenses.isNotEmpty()) {
+                    lenses.forEach { lens ->
+                        val selected = (state.selectedLensId == lens.id) ||
+                            (state.selectedLensId == null && abs(state.zoomRatio - lens.zoomRatio) < 0.25f)
+                        Box(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .widthIn(min = 38.dp)
+                                .clip(RoundedCornerShape(17.dp))
+                                .background(if (selected) AppleGold else Color.Transparent)
+                                .clickable { viewModel.selectLens(lens) }
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (selected) "${lens.label}•${lens.focalLength35mm}mm" else lens.label,
+                                color = if (selected) Color.Black else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                } else {
+                    listOf(1.0f, 2.0f).forEach { z ->
+                        val selected = abs(state.zoomRatio - z) < 0.25f
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (selected) AppleGold else Color.Transparent)
+                                .clickable { viewModel.setZoom(z) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "${z.toInt()}x",
+                                color = if (selected) Color.Black else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }
@@ -1088,18 +1130,44 @@ private fun PillToggle(
     }
 }
 
+private val PRO_SHUTTER_PRESETS_NS = longArrayOf(
+    250_000L,      // 1/4000s
+    500_000L,      // 1/2000s
+    1_000_000L,    // 1/1000s
+    2_000_000L,    // 1/500s
+    4_000_000L,    // 1/250s
+    8_000_000L,    // 1/125s
+    16_666_666L,   // 1/60s
+    33_333_333L,   // 1/30s
+    66_666_666L,   // 1/15s
+    125_000_000L,  // 1/8s
+    250_000_000L,  // 1/4s
+    500_000_000L   // 1/2s
+)
+
+private fun formatShutterNs(ns: Long): String {
+    if (ns >= 450_000_000L) return String.format("%.1fs", ns / 1_000_000_000.0)
+    val denom = (1_000_000_000.0 / ns.coerceAtLeast(1L)).toInt().coerceAtLeast(1)
+    return "1/${denom}s"
+}
+
 @Composable
 private fun ProManualControlsBar(
     params: ProManualParams,
-    evMin: Int,
-    evMax: Int,
-    supportsManualFocus: Boolean,
-    minFocusDiopters: Float,
+    caps: HardwareCapabilities,
+    onSelectExposureMode: (ExposurePriorityMode) -> Unit,
     onUpdate: (ProManualParams) -> Unit
 ) {
-    val safeMin = evMin.toFloat()
-    val safeMax = max(evMin + 1, evMax).toFloat()
-    val maxDiopter = max(1.0f, minFocusDiopters)
+    val safeMinEv = caps.evMin.toFloat()
+    val safeMaxEv = max(caps.evMin + 1, caps.evMax).toFloat()
+    val maxDiopter = max(1.0f, caps.minFocusDistanceDiopters)
+    val isoMinF = caps.isoRangeMin.toFloat()
+    val isoMaxF = max(caps.isoRangeMin + 50, minOf(caps.isoRangeMax, 6400)).toFloat()
+
+    // Find nearest shutter preset index
+    val shutterIndex = PRO_SHUTTER_PRESETS_NS.indices.minByOrNull { idx ->
+        abs(PRO_SHUTTER_PRESETS_NS[idx] - params.shutterSpeedNs)
+    } ?: 6
 
     Column(
         modifier = Modifier
@@ -1111,39 +1179,50 @@ private fun ProManualControlsBar(
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
+        // Hybrid Exposure Priority Mode Selector: AUTO | S (Shutter Priority) | ISO (ISO Priority) | M (Manual) | AF/MF | AWB/WB
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PillToggle(
-                    label = if (params.autoExposure) "AE AUTO" else "AE MANUAL",
-                    active = !params.autoExposure,
-                    accent = AppleGold,
-                    onClick = { onUpdate(params.copy(autoExposure = !params.autoExposure)) }
-                )
-                if (supportsManualFocus) {
-                    val isMf = params.manualFocusDistance != null
+            ExposurePriorityMode.entries.forEach { expMode ->
+                val enabled = (expMode == ExposurePriorityMode.AUTO) || caps.supportsManualExposureBracket
+                if (enabled) {
                     PillToggle(
-                        label = if (isMf) "MF" else "AF",
-                        active = isMf,
-                        accent = MintOptimal,
-                        onClick = {
-                            onUpdate(
-                                params.copy(
-                                    manualFocusDistance = if (isMf) null else (maxDiopter * 0.25f)
-                                )
-                            )
-                        }
+                        label = expMode.shortLabel,
+                        active = params.exposureMode == expMode,
+                        accent = AppleGold,
+                        onClick = { onSelectExposureMode(expMode) }
                     )
                 }
             }
-            Text("ISO ${params.iso}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Text("WB ${params.whiteBalanceKelvin}K", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            if (caps.supportsFocusDistanceControl) {
+                val isMf = params.manualFocusDistance != null
+                PillToggle(
+                    label = if (isMf) "MF" else "AF",
+                    active = isMf,
+                    accent = MintOptimal,
+                    onClick = {
+                        onUpdate(
+                            params.copy(
+                                manualFocusDistance = if (isMf) null else (maxDiopter * 0.25f)
+                            )
+                        )
+                    }
+                )
+            }
+            PillToggle(
+                label = if (params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL) "${params.whiteBalanceKelvin}K" else "AWB",
+                active = params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL,
+                accent = LeicaRed,
+                onClick = { onUpdate(params.copy(manualWhiteBalance = !params.manualWhiteBalance)) }
+            )
         }
 
-        if (supportsManualFocus && params.manualFocusDistance != null) {
+        // Manual Focus Pull Slider
+        if (caps.supportsFocusDistanceControl && params.manualFocusDistance != null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("MF", color = MintOptimal, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
                 Slider(
@@ -1154,41 +1233,77 @@ private fun ProManualControlsBar(
                     colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
                 )
                 val distLabel = if (params.manualFocusDistance < 0.12f) "∞" else String.format("%.1fD", params.manualFocusDistance)
-                Text(distLabel, color = MintOptimal, fontSize = 10.sp, modifier = Modifier.width(34.dp))
+                Text(distLabel, color = MintOptimal, fontSize = 10.sp, modifier = Modifier.width(44.dp))
             }
         }
 
-        if (params.autoExposure) {
+        // Shutter Speed Slider (Locked in S & M modes!)
+        if (params.exposureMode == ExposurePriorityMode.SHUTTER_PRIORITY ||
+            params.exposureMode == ExposurePriorityMode.MANUAL
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("EV", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp, modifier = Modifier.width(34.dp))
+                Text("S", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
                 Slider(
-                    value = params.evCompensation.toFloat().coerceIn(safeMin, safeMax),
-                    onValueChange = { onUpdate(params.copy(evCompensation = it.toInt())) },
-                    valueRange = safeMin..safeMax,
+                    value = shutterIndex.toFloat(),
+                    onValueChange = { idx ->
+                        val pickedNs = PRO_SHUTTER_PRESETS_NS[idx.toInt().coerceIn(0, PRO_SHUTTER_PRESETS_NS.lastIndex)]
+                            .coerceIn(caps.exposureRangeNsMin, caps.exposureRangeNsMax)
+                        onUpdate(params.copy(shutterSpeedNs = pickedNs))
+                    },
+                    valueRange = 0f..PRO_SHUTTER_PRESETS_NS.lastIndex.toFloat(),
+                    steps = PRO_SHUTTER_PRESETS_NS.size - 2,
                     modifier = Modifier.weight(1f),
                     colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
                 )
+                Text(formatShutterNs(params.shutterSpeedNs), color = AppleGold, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(44.dp))
             }
-        } else {
+        }
+
+        // ISO Slider (Locked in ISO & M modes!)
+        if (params.exposureMode == ExposurePriorityMode.ISO_PRIORITY ||
+            params.exposureMode == ExposurePriorityMode.MANUAL
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("ISO", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp, modifier = Modifier.width(34.dp))
+                Text("ISO", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
                 Slider(
-                    value = params.iso.toFloat(),
+                    value = params.iso.toFloat().coerceIn(isoMinF, isoMaxF),
                     onValueChange = { onUpdate(params.copy(iso = it.toInt())) },
-                    valueRange = 50f..3200f,
+                    valueRange = isoMinF..isoMaxF,
                     modifier = Modifier.weight(1f),
                     colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
                 )
+                Text("${params.iso}", color = AppleGold, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(44.dp))
             }
+        }
+
+        // EV Compensation Slider (Available in AUTO, S, and ISO hybrid modes!)
+        if (params.exposureMode != ExposurePriorityMode.MANUAL) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("WB", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp, modifier = Modifier.width(34.dp))
+                Text("EV", color = Color.White.copy(alpha = 0.75f), fontSize = 11.sp, modifier = Modifier.width(34.dp))
+                Slider(
+                    value = params.evCompensation.toFloat().coerceIn(safeMinEv, safeMaxEv),
+                    onValueChange = { onUpdate(params.copy(evCompensation = it.toInt())) },
+                    valueRange = safeMinEv..safeMaxEv,
+                    modifier = Modifier.weight(1f),
+                    colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
+                )
+                val evTxt = String.format("%+.1f", params.evCompensation * caps.evStep)
+                Text(evTxt, color = Color.White, fontSize = 10.sp, modifier = Modifier.width(44.dp))
+            }
+        }
+
+        // White Balance Kelvin Slider
+        if (params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("WB", color = LeicaRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
                 Slider(
                     value = params.whiteBalanceKelvin.toFloat(),
-                    onValueChange = { onUpdate(params.copy(whiteBalanceKelvin = it.toInt())) },
+                    onValueChange = { onUpdate(params.copy(whiteBalanceKelvin = it.toInt(), manualWhiteBalance = true)) },
                     valueRange = 2800f..8500f,
                     modifier = Modifier.weight(1f),
                     colors = SliderDefaults.colors(thumbColor = LeicaRed, activeTrackColor = LeicaRed)
                 )
+                Text("${params.whiteBalanceKelvin}K", color = LeicaRed, fontSize = 10.sp, modifier = Modifier.width(44.dp))
             }
         }
     }

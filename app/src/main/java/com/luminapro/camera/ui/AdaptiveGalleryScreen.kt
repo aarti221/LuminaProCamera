@@ -17,10 +17,13 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
@@ -39,6 +42,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.luminapro.camera.gpu.ProGpuVideoPlayerView
+import com.luminapro.camera.gpu.VideoPlaybackState
 import com.luminapro.camera.model.*
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import com.luminapro.camera.storage.PortraitSidecarData
@@ -46,6 +55,13 @@ import com.luminapro.camera.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private fun formatDurationMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format("%d:%02d", mins, secs)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,19 +72,37 @@ fun AdaptiveGalleryScreen(
 ) {
     val items by viewModel.galleryItems.collectAsState()
     var selectedItem by remember { mutableStateOf<GalleryMediaItem?>(null) }
+    var activeFilter by remember { mutableStateOf(GalleryMediaFilter.ALL) }
 
     LaunchedEffect(Unit) {
         viewModel.refreshGallery()
     }
 
     if (selectedItem != null) {
-        ColorGradingEditorScreen(
-            item = selectedItem!!,
-            viewModel = viewModel,
-            isExpandedScreen = (widthSizeClass == WindowWidthSizeClass.Expanded),
-            onClose = { selectedItem = null }
-        )
+        if (selectedItem!!.isVideo) {
+            VideoGradingPlayerScreen(
+                item = selectedItem!!,
+                viewModel = viewModel,
+                isExpandedScreen = (widthSizeClass == WindowWidthSizeClass.Expanded),
+                onClose = { selectedItem = null }
+            )
+        } else {
+            ColorGradingEditorScreen(
+                item = selectedItem!!,
+                viewModel = viewModel,
+                isExpandedScreen = (widthSizeClass == WindowWidthSizeClass.Expanded),
+                onClose = { selectedItem = null }
+            )
+        }
         return
+    }
+
+    val filteredItems = remember(items, activeFilter) {
+        when (activeFilter) {
+            GalleryMediaFilter.ALL -> items
+            GalleryMediaFilter.PHOTOS -> items.filter { !it.isVideo }
+            GalleryMediaFilter.VIDEOS -> items.filter { it.isVideo }
+        }
     }
 
     val columns = when (widthSizeClass) {
@@ -90,7 +124,7 @@ fun AdaptiveGalleryScreen(
                 title = {
                     Column {
                         Text("Lumina Studio Gallery", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("${items.size} items • Adaptive ${columns}-col", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
+                        Text("${filteredItems.size} items • Adaptive ${columns}-col", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
                     }
                 },
                 actions = {
@@ -101,26 +135,63 @@ fun AdaptiveGalleryScreen(
             )
         }
     ) { padding ->
-        if (items.isEmpty()) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentAlignment = Alignment.Center
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            // Part 7: Unified Photo + Video Filter Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("No photos captured yet. Capture a photo to edit & color grade!", color = Color.White.copy(alpha = 0.6f))
+                GalleryMediaFilter.entries.forEach { f ->
+                    val selected = activeFilter == f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (selected) AppleGold else Color(0xFF171A24))
+                            .border(1.dp, if (selected) AppleGold else SubtleBorder, RoundedCornerShape(16.dp))
+                            .clickable { activeFilter = f }
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = f.label,
+                            color = if (selected) Color.Black else Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(columns),
-                modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                items(items, key = { it.uri.toString() }) { media ->
-                    GalleryThumbnailTile(
-                        item = media,
-                        viewModel = viewModel,
-                        onClick = { selectedItem = media }
+
+            if (filteredItems.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (activeFilter == GalleryMediaFilter.VIDEOS) {
+                            "No videos recorded yet. Record in CINEMATIC mode to play & LUT-grade here!"
+                        } else {
+                            "No media captured yet. Capture a photo or video to edit & color grade!"
+                        },
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 13.sp
                     )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(filteredItems, key = { it.uri.toString() }) { media ->
+                        GalleryThumbnailTile(
+                            item = media,
+                            viewModel = viewModel,
+                            onClick = { selectedItem = media }
+                        )
+                    }
                 }
             }
         }
@@ -134,11 +205,17 @@ private fun GalleryThumbnailTile(
     onClick: () -> Unit
 ) {
     var thumb by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
-    val isRefocusable = remember(item.displayName) { viewModel.mediaExport.hasPortraitSidecar(item.displayName) }
+    val isRefocusable = remember(item.displayName, item.isVideo) {
+        !item.isVideo && viewModel.mediaExport.hasPortraitSidecar(item.displayName)
+    }
 
     LaunchedEffect(item.uri) {
         thumb = withContext(Dispatchers.IO) {
-            viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 360)
+            if (item.isVideo) {
+                viewModel.mediaExport.loadVideoThumbnail(item.uri, targetSize = 360)
+            } else {
+                viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 360)
+            }
         }
     }
 
@@ -157,32 +234,372 @@ private fun GalleryThumbnailTile(
                 modifier = Modifier.fillMaxSize()
             )
         }
-        val isUhdr = item.displayName.contains("UHDR")
-        val isNight = item.displayName.contains("NIGHT")
-        if (isRefocusable || isUhdr || isNight || item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
+
+        if (item.isVideo) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
+                    .align(Alignment.Center)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xAA000000)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.PlayArrow,
+                    contentDescription = "Play Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
                     .padding(4.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(Color(0xCC000000))
                     .padding(horizontal = 5.dp, vertical = 2.dp)
             ) {
-                val badge = when {
-                    isRefocusable -> "f/ PORTRAIT"
-                    isUhdr && isNight -> "NIGHT UHDR"
-                    isUhdr -> "ULTRA HDR"
-                    isNight -> "NIGHT"
-                    item.displayName.contains("HDR") -> "HDR SR"
-                    item.displayName.contains("8K") -> "8K SR"
-                    else -> "8F PORTRAIT"
-                }
                 Text(
-                    text = badge,
-                    color = if (isRefocusable || isUhdr) MintOptimal else AppleGold,
+                    text = formatDurationMs(item.durationMs),
+                    color = Color.White,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold
                 )
+            }
+            if (item.displayName.contains("CINE")) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(LeicaRed.copy(alpha = 0.85f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "CINE",
+                        color = Color.White,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+        } else {
+            val isUhdr = item.displayName.contains("UHDR")
+            val isNight = item.displayName.contains("NIGHT")
+            val isDual = item.displayName.contains("DUAL")
+            if (isRefocusable || isUhdr || isNight || isDual || item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xCC000000))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    val badge = when {
+                        isRefocusable -> "f/ PORTRAIT"
+                        isUhdr && isNight -> "NIGHT UHDR"
+                        isUhdr -> "ULTRA HDR"
+                        isNight -> "NIGHT"
+                        isDual -> "RAW+JPG"
+                        item.displayName.contains("HDR") -> "HDR SR"
+                        item.displayName.contains("8K") -> "8K SR"
+                        else -> "8F PORTRAIT"
+                    }
+                    Text(
+                        text = badge,
+                        color = if (isRefocusable || isUhdr) MintOptimal else AppleGold,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// PART 7: LIVE OPENGL ES 3.0 VIDEO PLAYER + CINEMATIC LOG/LUT GRADING STUDIO
+// =============================================================================
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VideoGradingPlayerScreen(
+    item: GalleryMediaItem,
+    viewModel: CameraViewModel,
+    isExpandedScreen: Boolean,
+    onClose: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var playerViewRef by remember { mutableStateOf<ProGpuVideoPlayerView?>(null) }
+    var playback by remember { mutableStateOf(VideoPlaybackState()) }
+    var params by remember(item.uri) { mutableStateOf(ColorGradeParams()) }
+    var applyLogToRec709 by remember(item.uri) { mutableStateOf(item.displayName.contains("CINE")) }
+    var showOriginal by remember { mutableStateOf(false) }
+    var isMuted by remember { mutableStateOf(false) }
+
+    // Load saved non-destructive video look sidecar if user graded this clip before
+    LaunchedEffect(item.uri) {
+        val saved = withContext(Dispatchers.IO) {
+            viewModel.mediaExport.loadVideoGradePreset(item.displayName)
+        }
+        if (saved != null) {
+            params = saved.first
+            applyLogToRec709 = saved.second
+        }
+    }
+
+    LaunchedEffect(playerViewRef, params, applyLogToRec709, showOriginal) {
+        playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
+    }
+
+    DisposableEffect(lifecycleOwner, playerViewRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
+                Lifecycle.Event.ON_PAUSE -> playerViewRef?.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            playerViewRef?.onPause()
+            playerViewRef?.releaseAll()
+        }
+    }
+
+    Scaffold(
+        containerColor = ObsidianBg,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = ObsidianBg),
+                navigationIcon = {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
+                    }
+                },
+                title = {
+                    Column {
+                        Text("Video LUT Studio", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "${playback.videoWidth}×${playback.videoHeight} • ${formatDurationMs(playback.durationMs.toLong())}",
+                            color = Color.White.copy(alpha = 0.6f),
+                            fontSize = 10.sp
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showOriginal = !showOriginal }) {
+                        Icon(
+                            Icons.Rounded.Compare,
+                            contentDescription = "Before/After",
+                            tint = if (showOriginal) AppleGold else Color.White
+                        )
+                    }
+                    // Grab Full-Res Graded Still Frame from Video!
+                    IconButton(onClick = {
+                        playerViewRef?.captureGradedFrame { bmp ->
+                            if (bmp != null) {
+                                scope.launch(Dispatchers.IO) {
+                                    viewModel.mediaExport.saveBitmap(bmp, OutputFormat.JPEG, "LUMINA_VIDFRAME")
+                                    bmp.recycle()
+                                    viewModel.refreshGallery()
+                                    withContext(Dispatchers.Main) {
+                                        viewModel.showToast("Saved Graded Video Still Frame!")
+                                    }
+                                }
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = "Grab Graded Frame", tint = AppleGold)
+                    }
+                    // Save Non-Destructive Video Look Preset!
+                    IconButton(onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            viewModel.mediaExport.saveVideoGradePreset(item.displayName, params, applyLogToRec709)
+                            withContext(Dispatchers.Main) {
+                                viewModel.showToast("Saved Video LUT Look!")
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Save, contentDescription = "Save Video Look", tint = MintOptimal)
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        val playerPane: @Composable (Modifier) -> Unit = { mod ->
+            Column(modifier = mod.background(Color.Black)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clickable { playerViewRef?.togglePlayPause() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            ProGpuVideoPlayerView(ctx).apply {
+                                onPlaybackStateChanged = { st -> playback = st }
+                                updateGrade(params, applyLogToRec709, showOriginal)
+                                setVideoUri(item.uri)
+                                playerViewRef = this
+                            }
+                        }
+                    )
+
+                    if (!playback.isPlaying && playback.isPrepared) {
+                        Box(
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xAA000000)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = "Play", tint = Color.White, modifier = Modifier.size(36.dp))
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xBB000000))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        val badgeTxt = when {
+                            showOriginal -> "RAW ORIGINAL VIDEO"
+                            applyLogToRec709 -> "LOG→709 • ${params.profile.label}"
+                            else -> "GPU LUT • ${params.profile.label}"
+                        }
+                        Text(badgeTxt, color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                // Video Playback Scrubber & Controls
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0A0C12))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = { playerViewRef?.togglePlayPause() }, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = "Play/Pause",
+                            tint = AppleGold
+                        )
+                    }
+                    Text(
+                        text = formatDurationMs(playback.positionMs.toLong()),
+                        color = Color.White,
+                        fontSize = 11.sp
+                    )
+                    Slider(
+                        value = playback.positionMs.toFloat().coerceIn(0f, playback.durationMs.coerceAtLeast(1).toFloat()),
+                        onValueChange = { playerViewRef?.seekToMs(it.toInt()) },
+                        valueRange = 0f..playback.durationMs.coerceAtLeast(1).toFloat(),
+                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = LeicaRed)
+                    )
+                    Text(
+                        text = formatDurationMs(playback.durationMs.toLong()),
+                        color = Color.White.copy(alpha = 0.7f),
+                        fontSize = 11.sp
+                    )
+                    IconButton(
+                        onClick = {
+                            isMuted = !isMuted
+                            playerViewRef?.setMuted(isMuted)
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                            contentDescription = "Mute",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        val gradingPane: @Composable (Modifier) -> Unit = { mod ->
+            Column(
+                modifier = mod
+                    .background(Color(0xFF0E1016))
+                    .verticalScroll(rememberScrollState())
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("CINEMATIC LOG & LUT GRADING", color = MintOptimal, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (applyLogToRec709) MintOptimal.copy(alpha = 0.25f) else Color(0xFF1A1E29))
+                            .border(1.dp, if (applyLogToRec709) MintOptimal else SubtleBorder, RoundedCornerShape(12.dp))
+                            .clickable { applyLogToRec709 = !applyLogToRec709 }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = if (applyLogToRec709) "LOG → REC.709 ON" else "LOG → REC.709 OFF",
+                            color = if (applyLogToRec709) MintOptimal else Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ColorProfile.entries.forEach { preset ->
+                        val active = params.profile == preset
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) LeicaRed else Color(0xFF1A1E29))
+                                .clickable { params = params.copy(profile = preset) }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(preset.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { params = params.copy(exposure = it) }
+                GradeSlider("Contrast", params.contrast, -0.5f..0.8f) { params = params.copy(contrast = it) }
+                GradeSlider("Highlights", params.highlights, -1f..1f) { params = params.copy(highlights = it) }
+                GradeSlider("Shadows", params.shadows, -1f..1f) { params = params.copy(shadows = it) }
+                GradeSlider("Temperature", params.temperature, -1f..1f) { params = params.copy(temperature = it) }
+                GradeSlider("Tint", params.tint, -1f..1f) { params = params.copy(tint = it) }
+                GradeSlider("Saturation", params.saturation, -1f..1f) { params = params.copy(saturation = it) }
+                GradeSlider("Vibrance", params.vibrance, -1f..1f) { params = params.copy(vibrance = it) }
+                GradeSlider("Vignette", params.vignette, 0f..1f) { params = params.copy(vignette = it) }
+            }
+        }
+
+        if (isExpandedScreen) {
+            Row(modifier = Modifier.fillMaxSize().padding(padding)) {
+                playerPane(Modifier.weight(1.4f).fillMaxHeight())
+                gradingPane(Modifier.weight(1f).fillMaxHeight())
+            }
+        } else {
+            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                playerPane(Modifier.weight(1.2f).fillMaxWidth())
+                gradingPane(Modifier.weight(1f).fillMaxWidth())
             }
         }
     }
@@ -201,7 +618,6 @@ private fun ColorGradingEditorScreen(
     var originalBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var isUltraHdrSource by remember(item.uri) { mutableStateOf(false) }
 
-    // Dynamically enable Window COLOR_MODE_HDR on Android 14+ when displaying an Ultra HDR photo!
     DisposableEffect(isUltraHdrSource) {
         val activity = context as? Activity
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && activity != null) {
@@ -223,7 +639,6 @@ private fun ColorGradingEditorScreen(
     var showOriginal by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
 
-    // Part 3: Live Post-Capture Portrait Refocus & Aperture State
     var portraitFStop by remember(item.uri) { mutableFloatStateOf(2.0f) }
     var portraitFocusDepth by remember(item.uri) { mutableFloatStateOf(0.04f) }
     var portraitBokehStyle by remember(item.uri) { mutableStateOf(BokehStyle.NATURAL_OPTICAL) }
@@ -254,8 +669,6 @@ private fun ColorGradingEditorScreen(
         }
     }
 
-    // Live C++ Re-Render Pipeline:
-    // If Portrait sidecar exists -> runs Physical Optical Bokeh (f-Stop + Focus Depth + Lens Style) -> then Color Grade!
     LaunchedEffect(originalBitmap, portraitSidecar, portraitFStop, portraitFocusDepth, portraitBokehStyle, params) {
         val baseSrc = originalBitmap ?: return@LaunchedEffect
         val sidecar = portraitSidecar
@@ -422,7 +835,6 @@ private fun ColorGradingEditorScreen(
                 modifier = mod
                     .background(Color.Black)
                     .pointerInput(portraitSidecar, zoomScale) {
-                        // Tap anywhere on a Portrait photo (at 1x zoom) to physically refocus on that depth plane!
                         detectTapGestures { offset ->
                             val sc = portraitSidecar
                             if (sc != null && zoomScale <= 1.05f) {
@@ -432,7 +844,6 @@ private fun ColorGradingEditorScreen(
                                 val px = (nx * (depthBmp.width - 1)).toInt().coerceIn(0, depthBmp.width - 1)
                                 val py = (ny * (depthBmp.height - 1)).toInt().coerceIn(0, depthBmp.height - 1)
                                 val sampledPixel = depthBmp.getPixel(px, py)
-                                // Green channel stores continuous physical depth (0 = subject, 255 = far BG)
                                 val sampledDepth = ((sampledPixel shr 8) and 0xFF) / 255f
                                 portraitFocusDepth = sampledDepth
                                 refocusTapMarker = offset
@@ -473,7 +884,6 @@ private fun ColorGradingEditorScreen(
                     )
                 } ?: CircularProgressIndicator(color = AppleGold)
 
-                // Draw Refocus Ring when user taps a point in Portrait Refocus Studio
                 if (refocusTapMarker != null && portraitSidecar != null && zoomScale <= 1.05f) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         drawCircle(
@@ -517,7 +927,6 @@ private fun ColorGradingEditorScreen(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Part 3: Dedicated Post-Capture Portrait Refocus & Optical Bokeh Controls
                 if (portraitSidecar != null) {
                     Column(
                         modifier = Modifier

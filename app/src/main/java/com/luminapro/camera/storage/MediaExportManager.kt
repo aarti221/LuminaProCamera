@@ -11,11 +11,15 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.media.Image
+import android.media.MediaMetadataRetriever
+import android.util.Size
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import androidx.heifwriter.HeifWriter
+import com.luminapro.camera.model.ColorGradeParams
+import com.luminapro.camera.model.ColorProfile
 import com.luminapro.camera.model.GalleryMediaItem
 import com.luminapro.camera.model.OutputFormat
 import com.luminapro.camera.nativebridge.NativeImageEngine
@@ -95,7 +99,7 @@ class MediaExportManager(private val context: Context) {
 
         return when (format) {
             OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
-            OutputFormat.JPEG, OutputFormat.RAW_DNG -> saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
+            OutputFormat.JPEG, OutputFormat.RAW_DNG, OutputFormat.RAW_PLUS_JPEG -> saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
         }
     }
 
@@ -248,9 +252,11 @@ class MediaExportManager(private val context: Context) {
         }
     }
 
-    fun loadGalleryMedia(limit: Int = 80): List<GalleryMediaItem> {
+    fun loadGalleryMedia(limit: Int = 100): List<GalleryMediaItem> {
         val items = mutableListOf<GalleryMediaItem>()
-        val projection = arrayOf(
+
+        // 1. Query Photos
+        val imgProj = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.DATE_ADDED,
@@ -258,13 +264,13 @@ class MediaExportManager(private val context: Context) {
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT
         )
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        val imgSort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
         context.contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
+            imgProj,
             null,
             null,
-            sortOrder
+            imgSort
         )?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
@@ -284,12 +290,121 @@ class MediaExportManager(private val context: Context) {
                         mimeType = cursor.getString(mimeCol) ?: "image/jpeg",
                         width = cursor.getInt(wCol),
                         height = cursor.getInt(hCol),
-                        isVideo = false
+                        isVideo = false,
+                        durationMs = 0L
                     )
                 )
             }
         }
-        return items
+
+        // 2. Query Videos (Cinematic Log, 10-Bit HLG10 & MP4 clips!)
+        val vidProj = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.MIME_TYPE,
+            MediaStore.Video.Media.WIDTH,
+            MediaStore.Video.Media.HEIGHT,
+            MediaStore.Video.Media.DURATION
+        )
+        val vidSort = "${MediaStore.Video.Media.DATE_ADDED} DESC"
+        var vidCount = 0
+        context.contentResolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            vidProj,
+            null,
+            null,
+            vidSort
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
+            val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
+            val wCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
+            val hCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+            val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+
+            while (cursor.moveToNext() && vidCount < limit) {
+                val id = cursor.getLong(idCol)
+                val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                items.add(
+                    GalleryMediaItem(
+                        uri = uri,
+                        displayName = cursor.getString(nameCol) ?: "Video",
+                        dateAddedSec = cursor.getLong(dateCol),
+                        mimeType = cursor.getString(mimeCol) ?: "video/mp4",
+                        width = cursor.getInt(wCol),
+                        height = cursor.getInt(hCol),
+                        isVideo = true,
+                        durationMs = cursor.getLong(durCol)
+                    )
+                )
+                vidCount++
+            }
+        }
+
+        return items.sortedByDescending { it.dateAddedSec }.take(limit)
+    }
+
+    fun loadVideoThumbnail(uri: Uri, targetSize: Int = 360): Bitmap? {
+        return try {
+            context.contentResolver.loadThumbnail(uri, Size(targetSize, targetSize), null)
+        } catch (_: Exception) {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(context, uri)
+                mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+                null
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun videoGradeDir(): File {
+        val dir = File(context.filesDir, "video_grade_looks")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun saveVideoGradePreset(displayName: String, params: ColorGradeParams, logTo709: Boolean) {
+        val key = sidecarKeyFromName(displayName)
+        val line = listOf(
+            params.exposure, params.contrast, params.highlights, params.shadows,
+            params.temperature, params.tint, params.saturation, params.vibrance,
+            params.vignette, params.profile.ordinal, if (logTo709) 1 else 0
+        ).joinToString(",")
+        try {
+            File(videoGradeDir(), "${key}_look.txt").writeText(line)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadVideoGradePreset(displayName: String): Pair<ColorGradeParams, Boolean>? {
+        val key = sidecarKeyFromName(displayName)
+        val file = File(videoGradeDir(), "${key}_look.txt")
+        if (!file.exists()) return null
+        return try {
+            val p = file.readText().trim().split(",")
+            if (p.size < 11) return null
+            val profile = ColorProfile.entries.getOrElse(p[9].toIntOrNull() ?: 0) { ColorProfile.APPLE_NATURAL }
+            val grade = ColorGradeParams(
+                exposure = p[0].toFloatOrNull() ?: 0f,
+                contrast = p[1].toFloatOrNull() ?: 0f,
+                highlights = p[2].toFloatOrNull() ?: 0f,
+                shadows = p[3].toFloatOrNull() ?: 0f,
+                temperature = p[4].toFloatOrNull() ?: 0f,
+                tint = p[5].toFloatOrNull() ?: 0f,
+                saturation = p[6].toFloatOrNull() ?: 0f,
+                vibrance = p[7].toFloatOrNull() ?: 0f,
+                vignette = p[8].toFloatOrNull() ?: 0f,
+                profile = profile
+            )
+            grade to (p[10].toIntOrNull() == 1)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun decodeBitmap(uri: Uri, maxDimension: Int = 2048): Bitmap? {
@@ -321,7 +436,7 @@ class MediaExportManager(private val context: Context) {
     }
 
     private fun sidecarKeyFromName(displayName: String): String {
-        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_\-]"), "_")
     }
 
     fun getDisplayNameForUri(uri: Uri): String? {

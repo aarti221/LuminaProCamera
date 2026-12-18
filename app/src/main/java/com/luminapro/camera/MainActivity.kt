@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -36,6 +38,22 @@ import com.luminapro.camera.ui.theme.ObsidianBg
 class MainActivity : ComponentActivity() {
 
     private val viewModel: CameraViewModel by viewModels()
+    private var isGalleryOpen: Boolean = false
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        if ((code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            !isGalleryOpen &&
+            viewModel.uiState.value.volumeButtonShutterEnabled
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                window.decorView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                viewModel.onShutterPressed()
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,6 +83,10 @@ class MainActivity : ComponentActivity() {
                 }
                 var showGallery by remember { mutableStateOf(false) }
 
+                LaunchedEffect(showGallery) {
+                    isGalleryOpen = showGallery
+                }
+
                 val launcher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) { results ->
@@ -91,7 +113,7 @@ class MainActivity : ComponentActivity() {
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Camera, Microphone, and Media permissions are required for 20-Frame 8K Super-Resolution, 8-Frame Pro Portrait, and Cinematic Log Video.",
+                                text = "Camera, Microphone, and Media permissions are required for Multi-Lens Pro Capture, Super-Resolution HDR, Night Sight, and 10-Bit Video.",
                                 color = Color.White.copy(alpha = 0.7f),
                                 fontSize = 14.sp,
                                 textAlign = TextAlign.Center
