@@ -287,9 +287,10 @@ class ProCamera2Controller(private val context: Context) {
         return matchingIds.maxByOrNull { id ->
             try {
                 val chars = cameraManager.getCameraCharacteristics(id)
-                val maxSize = getLargestJpegSize(chars, useMaxSensor = true)
-                val isPrimaryBias = if (id == matchingIds.first()) 1.05 else 1.0
-                (maxSize.width.toDouble() * maxSize.height.toDouble()) * isPrimaryBias
+                val (maxSize, detectedMp) = getTrueSensorMegapixels(chars, useMaxSensor = true)
+                val area = max(maxSize.width.toDouble() * maxSize.height.toDouble(), detectedMp.toDouble() * 1_000_000.0)
+                val isPrimaryBias = if (id == matchingIds.first()) 1.03 else 1.0
+                area * isPrimaryBias
             } catch (_: Exception) {
                 0.0
             }
@@ -557,10 +558,8 @@ class ProCamera2Controller(private val context: Context) {
             profiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
         } else false
 
-        val stdSize = getLargestJpegSize(chars, useMaxSensor = false)
-        val maxSize = getLargestJpegSize(chars, useMaxSensor = true)
-        val stdMp = (stdSize.width.toLong() * stdSize.height.toLong()) / 1_000_000f
-        val maxMp = (maxSize.width.toLong() * maxSize.height.toLong()) / 1_000_000f
+        val (stdSize, stdMp) = getTrueSensorMegapixels(chars, useMaxSensor = false)
+        val (maxSize, maxMp) = getTrueSensorMegapixels(chars, useMaxSensor = true)
         val hasDistinctMaxRes = supportsUltraHiResCap &&
             (maxSize.width.toLong() * maxSize.height.toLong() > stdSize.width.toLong() * stdSize.height.toLong())
 
@@ -2691,6 +2690,43 @@ class ProCamera2Controller(private val context: Context) {
             ?: sizes.firstOrNull { it.width == 1920 && it.height == 1080 }
             ?: sizes.maxByOrNull { it.width * it.height }
             ?: Size(1920, 1080)
+    }
+
+    private fun getTrueSensorMegapixels(chars: CameraCharacteristics, useMaxSensor: Boolean): Pair<Size, Float> {
+        val largestJpeg = getLargestJpegSize(chars, useMaxSensor = useMaxSensor)
+        val jpegMp = (largestJpeg.width.toLong() * largestJpeg.height.toLong()) / 1_000_000f
+
+        val largestRaw = getLargestRawSize(chars, useMaxSensor = useMaxSensor)
+        val rawMp = if (largestRaw != null) {
+            (largestRaw.width.toLong() * largestRaw.height.toLong()) / 1_000_000f
+        } else 0f
+
+        val pixelArraySize = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            chars.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        } else null
+        val activeArrayRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val arrayMp = when {
+            pixelArraySize != null -> (pixelArraySize.width().toLong() * pixelArraySize.height().toLong()) / 1_000_000f
+            activeArrayRect != null -> (activeArrayRect.width().toLong() * activeArrayRect.height().toLong()) / 1_000_000f
+            else -> 0f
+        }
+
+        // Standard quad-bayer / 50MP / 64MP / 108MP / 200MP sensors snap cleanly to nominal sensor MP when within 6%
+        val rawCandidateMp = max(jpegMp, max(rawMp, arrayMp))
+        val nominalCandidates = listOf(8f, 12f, 13f, 16f, 20f, 24f, 32f, 48f, 50f, 64f, 108f, 200f)
+        val snappedMp = nominalCandidates.firstOrNull { nom ->
+            kotlin.math.abs(rawCandidateMp - nom) <= (nom * 0.06f)
+        } ?: rawCandidateMp
+
+        val resolvedSize = if (useMaxSensor && pixelArraySize != null &&
+            pixelArraySize.width().toLong() * pixelArraySize.height().toLong() >
+            largestJpeg.width.toLong() * largestJpeg.height.toLong()
+        ) {
+            Size(pixelArraySize.width(), pixelArraySize.height())
+        } else {
+            largestJpeg
+        }
+        return resolvedSize to snappedMp
     }
 
     private fun getLargestJpegSize(chars: CameraCharacteristics, useMaxSensor: Boolean): Size {
