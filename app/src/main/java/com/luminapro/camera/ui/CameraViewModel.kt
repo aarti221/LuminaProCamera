@@ -104,11 +104,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 customPresets = prefsManager.listPresetSummaries()
             )
         }
-        refreshGallery()
         refreshCustomLuts(restoreSavedSelection = true)
         refreshMicrophones()
         audioMeterManager.updateAudioConfig(_uiState.value.audioConfig)
-        checkUpdateOnAppOpen()
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(350L)
+            refreshGallery()
+        }
+        viewModelScope.launch {
+            delay(1800L)
+            checkUpdateOnAppOpen()
+        }
         cameraController.onLiveTelemetry = { telemetry ->
             _uiState.update { s ->
                 val fe = s.focusExposure
