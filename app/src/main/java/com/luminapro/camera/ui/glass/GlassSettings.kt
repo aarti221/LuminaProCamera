@@ -2,9 +2,11 @@ package com.luminapro.camera.ui.glass
 
 import android.Manifest
 import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,7 +19,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -32,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -534,19 +540,19 @@ fun GlassCompleteSettingsSheet(
 ) {
     val state by viewModel.uiState.collectAsState()
     val p = LocalGlassPalette.current
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
 
-    val hasLocationPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+    val hasLocationPerm = ContextCompat.checkSelfPermission(
         context,
         android.Manifest.permission.ACCESS_FINE_LOCATION
-    ) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
-        androidx.core.content.ContextCompat.checkSelfPermission(
+    ) == PackageManager.PERMISSION_GRANTED ||
+        ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED
 
-    val locationLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    val locationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
         val granted = perms[android.Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             perms[android.Manifest.permission.ACCESS_COARSE_LOCATION] == true
@@ -557,26 +563,25 @@ fun GlassCompleteSettingsSheet(
         }
     }
 
-    androidx.compose.foundation.layout.Box(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.62f))
             .clickable { onDismiss() }
     ) {
-        androidx.compose.material3.Surface(
+        Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .clickable(enabled = false) {},
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
             color = p.sheet,
-            border = androidx.compose.foundation.BorderStroke(1.dp, p.stroke)
+            border = BorderStroke(1.dp, p.stroke)
         ) {
-            androidx.compose.foundation.layout.Column(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp)
-                    .navigationBarsPadding(),
+                    .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
@@ -594,39 +599,40 @@ fun GlassCompleteSettingsSheet(
                     GlassPill("DONE", active = true, tone = GlassTone.GOLD) { onDismiss() }
                 }
 
-                androidx.compose.foundation.layout.Column(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(420.dp)
-                        .verticalScroll(androidx.compose.foundation.rememberScrollState()),
+                        .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text("CAPTURE & LOW LIGHT", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    GlassSwitch("HDR Bracketing (-2/+2 EV)", state.hdrBracketingEnabled) { viewModel.toggleHdrBracketing() }
-                    GlassSwitch("Ultra HDR Gainmap", state.ultraHdrEnabled) { viewModel.toggleUltraHdr() }
-                    GlassSwitch("Low Light Boost Preview", state.lowLightBoostEnabled) { viewModel.toggleLowLightBoost() }
-                    GlassSwitch("Star Shot Mode (Up to 5m)", state.starShot.enabled) { viewModel.toggleStarShotMode() }
-                    GlassSwitch("Sub-Pixel Star Alignment", state.starShot.starAlignEnabled) { viewModel.toggleStarShotAlignment() }
-                    GlassSwitch("Motion Photo Clip", state.motionPhotoConfig.enabled) { viewModel.toggleMotionPhoto() }
+                    GlassSwitch(checked = state.hdrBracketingEnabled) { viewModel.toggleHdrBracketing() }
+                    GlassSwitch(checked = state.ultraHdrEnabled) { viewModel.toggleUltraHdr() }
+                    GlassSwitch(checked = state.lowLightBoostEnabled) { viewModel.toggleLowLightBoost() }
+                    GlassSwitch(checked = state.starShot.enabled) { viewModel.toggleStarShotMode() }
+                    GlassSwitch(checked = state.starShot.starAlignEnabled) { viewModel.toggleStarShotAlignment() }
+                    GlassSwitch(checked = state.motionPhotoConfig.enabled) { viewModel.toggleMotionPhoto() }
 
                     Text("FOCUS, FRAMING & DISPLAY", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    GlassSwitch("DSLR 9-Point Multi-AF", state.dslrAf.enabled) { viewModel.toggleDslrMultiPointAf() }
-                    GlassSwitch("AI Composition Auto-Shutter", state.aiCompositionEnabled) { viewModel.toggleAiComposition() }
-                    GlassSwitch("Viewfinder Grid", state.showGrid) { viewModel.toggleGrid() }
-                    GlassSwitch("GPU Focus Peaking", state.focusPeakingEnabled) { viewModel.toggleFocusPeaking() }
-                    GlassSwitch("Highlight Zebras (94% IRE)", state.zebrasEnabled) { viewModel.toggleZebras() }
-                    GlassSwitch("IRE False Color Scope", state.falseColorEnabled) { viewModel.toggleFalseColor() }
-                    GlassSwitch("Rec.709 Log Monitoring Assist", state.logToRec709Assist) { viewModel.toggleLogToRec709Assist() }
+                    GlassSwitch(checked = state.dslrAf.enabled) { viewModel.toggleDslrMultiPointAf() }
+                    GlassSwitch(checked = state.aiCompositionEnabled) { viewModel.toggleAiComposition() }
+                    GlassSwitch(checked = state.showGrid) { viewModel.toggleGrid() }
+                    GlassSwitch(checked = state.focusPeakingEnabled) { viewModel.toggleFocusPeaking() }
+                    GlassSwitch(checked = state.zebrasEnabled) { viewModel.toggleZebras() }
+                    GlassSwitch(checked = state.falseColorEnabled) { viewModel.toggleFalseColor() }
+                    GlassSwitch(checked = state.logToRec709Assist) { viewModel.toggleLogToRec709Assist() }
                     GlassSwitch(
-                        "Adaptive Refresh (${state.activeRefreshRateHz}Hz)",
-                        state.refreshRateMode == com.luminapro.camera.model.RefreshRateMode.AUTO_ADAPTIVE
+                        checked = state.refreshRateMode == RefreshRateMode.AUTO_ADAPTIVE
                     ) { viewModel.toggleRefreshRateMode() }
 
                     Text("AUDIO, HARDWARE & PRESETS", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    GlassSwitch("Hardware Noise Suppressor", state.audioConfig.noiseSuppressorEnabled) { viewModel.toggleAudioNoiseSuppressor() }
-                    GlassSwitch("Wind Filter (120Hz High-Pass)", state.audioConfig.windHighPassEnabled) { viewModel.toggleAudioWindFilter() }
-                    GlassSwitch("Volume Button Shutter", state.volumeButtonShutterEnabled) { viewModel.toggleVolumeButtonShutter() }
-                    GlassSwitch("GPS EXIF Geo-Tagging", state.gpsGeoTagEnabled) {
+                    GlassSwitch(checked = state.audioConfig.noiseSuppressorEnabled) { viewModel.toggleAudioNoiseSuppressor() }
+                    GlassSwitch(checked = state.audioConfig.windHighPassEnabled) { viewModel.toggleAudioWindFilter() }
+                    GlassSwitch(checked = state.volumeButtonShutterEnabled) { viewModel.toggleVolumeButtonShutter() }
+                    GlassSwitch(
+                        checked = state.gpsGeoTagEnabled
+                    ) {
                         if (hasLocationPerm) {
                             viewModel.toggleGpsGeoTagging(true)
                         } else {
@@ -638,7 +644,9 @@ fun GlassCompleteSettingsSheet(
                             )
                         }
                     }
-                    GlassSwitch("Mode Deep Customization", state.modeCustomization.deepCustomizationEnabled) {
+                    GlassSwitch(
+                        checked = state.modeCustomization.deepCustomizationEnabled
+                    ) {
                         viewModel.toggleModeDeepCustomization(!state.modeCustomization.deepCustomizationEnabled)
                     }
                 }
