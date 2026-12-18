@@ -100,7 +100,8 @@ class CubeLutData(
 
 class CubeLutManager(private val context: Context) {
 
-    private val lutCache = mutableMapOf<String, CubeLutData>()
+    // Accessed from IO (import/select), Default (gallery render/export) and Main threads.
+    private val lutCache = java.util.concurrent.ConcurrentHashMap<String, CubeLutData>()
 
     private fun lutDir(): File {
         val dir = File(context.filesDir, "custom_cube_luts")
@@ -134,7 +135,7 @@ class CubeLutManager(private val context: Context) {
         return try {
             val rawDisplayName = queryDisplayName(uri) ?: "Cinema_LUT.cube"
             val baseTitle = rawDisplayName.substringBeforeLast(".")
-                .replace(Regex("[^A-Za-z0-9_\- ]"), "")
+                .replace(Regex("[^A-Za-z0-9_ -]"), "")
                 .trim()
                 .ifEmpty { "Cinema_LUT" }
 
@@ -212,12 +213,12 @@ class CubeLutManager(private val context: Context) {
         return try {
             BufferedReader(InputStreamReader(file.inputStream())).use { br ->
                 var lineCount = 0
-                while (lineCount < 80) {
+                while (lineCount < 512) {
                     val line = br.readLine() ?: break
                     lineCount++
                     val trimmed = line.trim()
                     if (trimmed.startsWith("LUT_3D_SIZE", ignoreCase = true)) {
-                        val parts = trimmed.split(Regex("\s+"))
+                        val parts = trimmed.split(Regex("\\s+"))
                         if (parts.size >= 2) return parts[1].toIntOrNull() ?: 0
                     }
                 }
@@ -256,7 +257,7 @@ class CubeLutManager(private val context: Context) {
                                 if (extracted.isNotEmpty()) title = extracted
                             }
                             line.startsWith("LUT_3D_SIZE", ignoreCase = true) -> {
-                                val parts = line.split(Regex("\s+"))
+                                val parts = line.split(Regex("\\s+"))
                                 val n = parts.getOrNull(1)?.toIntOrNull() ?: 0
                                 if (n !in 2..65) {
                                     throw IllegalArgumentException("Unsupported LUT_3D_SIZE: $n (expected 17 or 33)")
@@ -268,7 +269,7 @@ class CubeLutManager(private val context: Context) {
                                 throw IllegalArgumentException("1D .cube LUTs are not supported; please import a 3D .cube LUT")
                             }
                             line.startsWith("DOMAIN_MIN", ignoreCase = true) -> {
-                                val parts = line.split(Regex("\s+"))
+                                val parts = line.split(Regex("\\s+"))
                                 if (parts.size >= 4) {
                                     domainMinR = parts[1].toFloatOrNull() ?: 0f
                                     domainMinG = parts[2].toFloatOrNull() ?: 0f
@@ -276,7 +277,7 @@ class CubeLutManager(private val context: Context) {
                                 }
                             }
                             line.startsWith("DOMAIN_MAX", ignoreCase = true) -> {
-                                val parts = line.split(Regex("\s+"))
+                                val parts = line.split(Regex("\\s+"))
                                 if (parts.size >= 4) {
                                     domainMaxR = parts[1].toFloatOrNull() ?: 1f
                                     domainMaxG = parts[2].toFloatOrNull() ?: 1f
@@ -286,7 +287,7 @@ class CubeLutManager(private val context: Context) {
                             else -> {
                                 val buf = floats
                                 if (buf != null && writeIdx + 2 < buf.size) {
-                                    val parts = line.split(Regex("\s+"))
+                                    val parts = line.split(Regex("\\s+"))
                                     if (parts.size >= 3) {
                                         val r = parts[0].toFloatOrNull()
                                         val g = parts[1].toFloatOrNull()
