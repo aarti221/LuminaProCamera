@@ -15,6 +15,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.MeteringRectangle
@@ -31,6 +32,7 @@ import android.util.Size
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
 import com.luminapro.camera.model.FlashSetting
+import com.luminapro.camera.model.FocusStatus
 import com.luminapro.camera.model.HardwareCapabilities
 import com.luminapro.camera.model.ProManualParams
 import kotlinx.coroutines.CompletableDeferred
@@ -46,6 +48,13 @@ data class RawCaptureBundle(
     val exifOrientation: Int
 )
 
+data class LiveHardwareTelemetry(
+    val focusStatus: FocusStatus,
+    val iso: Int?,
+    val exposureTimeNs: Long?,
+    val aeLocked: Boolean
+)
+
 class ProCamera2Controller(private val context: Context) {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -57,6 +66,7 @@ class ProCamera2Controller(private val context: Context) {
     private var previewBuilder: CaptureRequest.Builder? = null
     private var currentCharacteristics: CameraCharacteristics? = null
     private var previewSurface: Surface? = null
+    private var currentPreviewSize: Size = Size(1920, 1080)
 
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
@@ -68,8 +78,67 @@ class ProCamera2Controller(private val context: Context) {
     private var currentLogToneCurve: Boolean = false
     private var currentManualParams: ProManualParams = ProManualParams()
     private var currentFlash: FlashSetting = FlashSetting.OFF
-    private var currentAfRegion: MeteringRectangle? = null
     private var isFront: Boolean = false
+
+    // Part 1: Hardware AF/AE Lock & Exposure Swipe State
+    private var currentAfRegion: MeteringRectangle? = null
+    private var currentEvIndex: Int = 0
+    private var isAeAfLocked: Boolean = false
+    private var isSpotAfActive: Boolean = false
+    private var isActivelyDraggingEv: Boolean = false
+    private var pendingAeLockAfterFocus: Boolean = false
+    private var lastTelemetryDispatchMs: Long = 0L
+
+    private var autoReturnContinuousAfRunnable: Runnable? = null
+    private var delayedAeLockRunnable: Runnable? = null
+
+    var onLiveTelemetry: ((LiveHardwareTelemetry) -> Unit)? = null
+
+    private val repeatingCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            val aeLocked = result.get(CaptureResult.CONTROL_AE_LOCK) == true
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+
+            if (pendingAeLockAfterFocus && isAeAfLocked && !isActivelyDraggingEv) {
+                val settled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                if (settled) {
+                    pendingAeLockAfterFocus = false
+                    cancelDelayedAeLock()
+                    engageHardwareAeLockNow()
+                }
+            }
+
+            val now = System.currentTimeMillis()
+            if (now - lastTelemetryDispatchMs >= 140L) {
+                lastTelemetryDispatchMs = now
+                val status = when {
+                    isAeAfLocked && !pendingAeLockAfterFocus -> FocusStatus.LOCKED
+                    afState == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> FocusStatus.FOCUSING
+                    afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> FocusStatus.FOCUSED
+                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> FocusStatus.FAILED
+                    else -> FocusStatus.IDLE
+                }
+                onLiveTelemetry?.invoke(
+                    LiveHardwareTelemetry(
+                        focusStatus = status,
+                        iso = iso,
+                        exposureTimeNs = expNs,
+                        aeLocked = aeLocked
+                    )
+                )
+            }
+        }
+    }
 
     fun startBackgroundThread() {
         if (bgThread == null) {
@@ -79,6 +148,7 @@ class ProCamera2Controller(private val context: Context) {
     }
 
     fun stopBackgroundThread() {
+        cancelFocusTimers()
         bgThread?.quitSafely()
         try {
             bgThread?.join()
@@ -87,6 +157,11 @@ class ProCamera2Controller(private val context: Context) {
         bgThread = null
         bgHandler = null
     }
+
+    fun getPreviewSize(): Size = currentPreviewSize
+
+    fun getSensorOrientation(): Int =
+        currentCharacteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
     fun selectCameraId(front: Boolean): String? {
         val targetFacing = if (front) {
@@ -132,6 +207,10 @@ class ProCamera2Controller(private val context: Context) {
             Range(1f, maxDigital)
         }
 
+        val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
+        val evStepRational = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val evStep = evStepRational?.toFloat()?.takeIf { it > 0f } ?: (1f / 3f)
+
         return HardwareCapabilities(
             hardwareLevelName = levelName,
             supportsMaxSensorMode = supportsMaxRes,
@@ -139,7 +218,10 @@ class ProCamera2Controller(private val context: Context) {
             supports10BitLog = supports10Bit,
             maxSensorMegapixels = mp,
             minZoom = zoomRange.lower,
-            maxZoom = zoomRange.upper
+            maxZoom = zoomRange.upper,
+            evMin = evRange.lower,
+            evMax = evRange.upper,
+            evStep = evStep
         )
     }
 
@@ -148,13 +230,14 @@ class ProCamera2Controller(private val context: Context) {
         surfaceTexture: SurfaceTexture,
         front: Boolean,
         useMaxSensor: Boolean,
-        onReady: (HardwareCapabilities) -> Unit,
+        onReady: (HardwareCapabilities, Size, Int) -> Unit,
         onError: (String) -> Unit
     ) {
         closeCamera()
         startBackgroundThread()
         isFront = front
         currentUseMaxSensor = useMaxSensor
+        resetFocusLockStateInternal()
 
         val camId = selectCameraId(front)
         if (camId == null) {
@@ -165,6 +248,7 @@ class ProCamera2Controller(private val context: Context) {
         currentCharacteristics = chars
 
         val previewSize = choosePreviewSize(chars)
+        currentPreviewSize = previewSize
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
         previewSurface = Surface(surfaceTexture)
 
@@ -184,7 +268,8 @@ class ProCamera2Controller(private val context: Context) {
                 override fun onOpened(device: CameraDevice) {
                     cameraDevice = device
                     createPreviewSession(onError)
-                    onReady(inspectCapabilities(front))
+                    val sensorOri = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                    onReady(inspectCapabilities(front), previewSize, sensorOri)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -224,7 +309,7 @@ class ProCamera2Controller(private val context: Context) {
                     if (cameraDevice == null) return
                     captureSession = session
                     try {
-                        session.setRepeatingRequest(builder.build(), null, bgHandler)
+                        session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, bgHandler)
                     } catch (e: Exception) {
                         onError("Preview start failed: ${e.message}")
                     }
@@ -239,6 +324,265 @@ class ProCamera2Controller(private val context: Context) {
         }
     }
 
+    private fun mapNormalizedPointToSensorRect(nx: Float, ny: Float, boxFraction: Float = 0.16f): MeteringRectangle? {
+        val chars = currentCharacteristics ?: return null
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+        val clampedX = nx.coerceIn(0.02f, 0.98f)
+        val clampedY = ny.coerceIn(0.02f, 0.98f)
+
+        val ux = if (isFront) 1f - clampedX else clampedX
+        val uy = clampedY
+
+        val sensorNormX: Float
+        val sensorNormY: Float
+        when (sensorOrientation) {
+            90 -> {
+                sensorNormX = uy
+                sensorNormY = 1f - ux
+            }
+            270 -> {
+                sensorNormX = 1f - uy
+                sensorNormY = ux
+            }
+            180 -> {
+                sensorNormX = 1f - ux
+                sensorNormY = 1f - uy
+            }
+            else -> {
+                sensorNormX = ux
+                sensorNormY = uy
+            }
+        }
+
+        val cx = (sensorNormX * activeArray.width()).toInt()
+        val cy = (sensorNormY * activeArray.height()).toInt()
+        val halfW = ((activeArray.width() * boxFraction) / 2f).toInt().coerceAtLeast(32)
+        val halfH = ((activeArray.height() * boxFraction) / 2f).toInt().coerceAtLeast(32)
+
+        val left = (cx - halfW).coerceIn(0, activeArray.width() - 2)
+        val top = (cy - halfH).coerceIn(0, activeArray.height() - 2)
+        val right = (cx + halfW).coerceIn(left + 1, activeArray.width())
+        val bottom = (cy + halfH).coerceIn(top + 1, activeArray.height())
+
+        return MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
+    fun triggerTapToFocus(nx: Float, ny: Float, resetEv: Boolean = true) {
+        val handler = bgHandler ?: return
+        handler.post {
+            val session = captureSession ?: return@post
+            val builder = previewBuilder ?: return@post
+            val region = mapNormalizedPointToSensorRect(nx, ny, boxFraction = 0.16f) ?: return@post
+
+            cancelFocusTimers()
+            isAeAfLocked = false
+            pendingAeLockAfterFocus = false
+            isSpotAfActive = true
+            isActivelyDraggingEv = false
+            currentAfRegion = region
+            if (resetEv) {
+                currentEvIndex = 0
+                currentManualParams = currentManualParams.copy(evCompensation = 0, manualFocusDistance = null)
+            } else {
+                currentManualParams = currentManualParams.copy(manualFocusDistance = null)
+            }
+
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                session.capture(builder.build(), null, handler)
+
+                applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                if (currentManualParams.autoExposure) {
+                    builder.set(
+                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                        CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+                    )
+                }
+                session.capture(builder.build(), repeatingCaptureCallback, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                builder.set(
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+                )
+
+                scheduleReturnToContinuousAf(5500L)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun triggerAeAfLock(nx: Float, ny: Float) {
+        val handler = bgHandler ?: return
+        handler.post {
+            val session = captureSession ?: return@post
+            val builder = previewBuilder ?: return@post
+            val region = mapNormalizedPointToSensorRect(nx, ny, boxFraction = 0.16f) ?: return@post
+
+            cancelFocusTimers()
+            isAeAfLocked = true
+            isSpotAfActive = true
+            pendingAeLockAfterFocus = true
+            isActivelyDraggingEv = false
+            currentAfRegion = region
+            currentManualParams = currentManualParams.copy(manualFocusDistance = null)
+
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                session.capture(builder.build(), null, handler)
+
+                applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                session.capture(builder.build(), repeatingCaptureCallback, handler)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+
+                delayedAeLockRunnable = Runnable {
+                    if (isAeAfLocked && !isActivelyDraggingEv) {
+                        pendingAeLockAfterFocus = false
+                        engageHardwareAeLockNow()
+                    }
+                }
+                handler.postDelayed(delayedAeLockRunnable!!, 450L)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun engageHardwareAeLockNow() {
+        val handler = bgHandler ?: return
+        val session = captureSession ?: return
+        val builder = previewBuilder ?: return
+        try {
+            applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun unlockAeAfLock() {
+        val handler = bgHandler ?: return
+        handler.post {
+            val session = captureSession ?: return@post
+            val builder = previewBuilder ?: return@post
+
+            cancelFocusTimers()
+            resetFocusLockStateInternal()
+            currentManualParams = currentManualParams.copy(evCompensation = 0)
+
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                session.capture(builder.build(), null, handler)
+
+                applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun setExposureCompensationFromSwipe(evIndex: Int, isActivelyDragging: Boolean) {
+        val handler = bgHandler ?: return
+        handler.post {
+            val chars = currentCharacteristics ?: return@post
+            val session = captureSession ?: return@post
+            val builder = previewBuilder ?: return@post
+
+            val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
+            val clamped = evIndex.coerceIn(evRange.lower, evRange.upper)
+
+            currentEvIndex = clamped
+            currentManualParams = currentManualParams.copy(autoExposure = true, evCompensation = clamped)
+            isActivelyDraggingEv = isActivelyDragging
+            cancelDelayedAeLock()
+
+            if (!isAeAfLocked && isSpotAfActive) {
+                cancelAutoReturnAf()
+                if (!isActivelyDragging) {
+                    scheduleReturnToContinuousAf(5500L)
+                }
+            }
+
+            try {
+                applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+                if (isActivelyDragging) {
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                } else if (isAeAfLocked) {
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                    delayedAeLockRunnable = Runnable {
+                        if (isAeAfLocked && !isActivelyDraggingEv) {
+                            engageHardwareAeLockNow()
+                        }
+                    }
+                    handler.postDelayed(delayedAeLockRunnable!!, 350L)
+                }
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scheduleReturnToContinuousAf(delayMs: Long) {
+        val handler = bgHandler ?: return
+        cancelAutoReturnAf()
+        autoReturnContinuousAfRunnable = Runnable {
+            if (!isAeAfLocked && !isActivelyDraggingEv && isSpotAfActive) {
+                isSpotAfActive = false
+                val session = captureSession ?: return@Runnable
+                val builder = previewBuilder ?: return@Runnable
+                try {
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                    session.capture(builder.build(), null, handler)
+                    applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        handler.postDelayed(autoReturnContinuousAfRunnable!!, delayMs)
+    }
+
+    private fun cancelAutoReturnAf() {
+        autoReturnContinuousAfRunnable?.let { bgHandler?.removeCallbacks(it) }
+        autoReturnContinuousAfRunnable = null
+    }
+
+    private fun cancelDelayedAeLock() {
+        delayedAeLockRunnable?.let { bgHandler?.removeCallbacks(it) }
+        delayedAeLockRunnable = null
+    }
+
+    private fun cancelFocusTimers() {
+        cancelAutoReturnAf()
+        cancelDelayedAeLock()
+    }
+
+    private fun resetFocusLockStateInternal() {
+        currentAfRegion = null
+        currentEvIndex = 0
+        isAeAfLocked = false
+        isSpotAfActive = false
+        isActivelyDraggingEv = false
+        pendingAeLockAfterFocus = false
+    }
+
     fun updateControls(
         zoomRatio: Float = currentZoomRatio,
         manualParams: ProManualParams = currentManualParams,
@@ -247,6 +591,7 @@ class ProCamera2Controller(private val context: Context) {
     ) {
         currentZoomRatio = zoomRatio
         currentManualParams = manualParams
+        currentEvIndex = manualParams.evCompensation
         currentFlash = flash
         currentLogToneCurve = logToneCurve
 
@@ -254,43 +599,32 @@ class ProCamera2Controller(private val context: Context) {
         val session = captureSession ?: return
         applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
         try {
-            session.setRepeatingRequest(builder.build(), null, bgHandler)
+            session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, bgHandler)
         } catch (_: Exception) {
         }
     }
 
     fun updatePersonFocusLock(normalizedBox: RectF?) {
-        val chars = currentCharacteristics ?: return
-        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val handler = bgHandler ?: return
+        handler.post {
+            currentAfRegion = if (normalizedBox != null) {
+                mapNormalizedPointToSensorRect(
+                    normalizedBox.centerX(),
+                    normalizedBox.centerY(),
+                    boxFraction = max(normalizedBox.width(), normalizedBox.height()).coerceIn(0.14f, 0.35f)
+                )
+            } else {
+                null
+            }
 
-        currentAfRegion = if (normalizedBox != null) {
-            val left = (normalizedBox.left * activeArray.width()).toInt().coerceIn(0, activeArray.width() - 2)
-            val top = (normalizedBox.top * activeArray.height()).toInt().coerceIn(0, activeArray.height() - 2)
-            val right = (normalizedBox.right * activeArray.width()).toInt().coerceIn(left + 1, activeArray.width())
-            val bottom = (normalizedBox.bottom * activeArray.height()).toInt().coerceIn(top + 1, activeArray.height())
-            MeteringRectangle(Rect(left, top, right, bottom), MeteringRectangle.METERING_WEIGHT_MAX)
-        } else {
-            null
+            val builder = previewBuilder ?: return@post
+            val session = captureSession ?: return@post
+            applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
+            try {
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+            } catch (_: Exception) {
+            }
         }
-
-        val builder = previewBuilder ?: return
-        val session = captureSession ?: return
-        applyActiveControlsToBuilder(builder, isVideo = mediaRecorder != null)
-        try {
-            session.setRepeatingRequest(builder.build(), null, bgHandler)
-        } catch (_: Exception) {
-        }
-    }
-
-    fun triggerTapFocus(nx: Float, ny: Float) {
-        val boxSize = 0.14f
-        val rect = RectF(
-            (nx - boxSize / 2f).coerceIn(0f, 1f),
-            (ny - boxSize / 2f).coerceIn(0f, 1f),
-            (nx + boxSize / 2f).coerceIn(0f, 1f),
-            (ny + boxSize / 2f).coerceIn(0f, 1f)
-        )
-        updatePersonFocusLock(rect)
     }
 
     private fun applyActiveControlsToBuilder(builder: CaptureRequest.Builder, isVideo: Boolean) {
@@ -314,21 +648,31 @@ class ProCamera2Controller(private val context: Context) {
             }
         }
 
+        val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+
         if (currentManualParams.manualFocusDistance != null) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, currentManualParams.manualFocusDistance)
+        } else if (isAeAfLocked || isSpotAfActive) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
         } else {
             builder.set(
                 CaptureRequest.CONTROL_AF_MODE,
                 if (isVideo) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                 else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             )
-            currentAfRegion?.let { region ->
-                val maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
-                val maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
-                if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-                if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
-            }
+        }
+
+        val region = currentAfRegion
+        if (region != null) {
+            if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+            if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+        } else if (activeArray != null) {
+            val defaultReset = MeteringRectangle(0, 0, 0, 0, MeteringRectangle.METERING_WEIGHT_DONT_CARE)
+            if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(defaultReset))
+            if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(defaultReset))
         }
 
         if (currentManualParams.autoExposure) {
@@ -342,11 +686,14 @@ class ProCamera2Controller(private val context: Context) {
             if (evRange != null) {
                 builder.set(
                     CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                    currentManualParams.evCompensation.coerceIn(evRange.lower, evRange.upper)
+                    currentEvIndex.coerceIn(evRange.lower, evRange.upper)
                 )
             }
+            val shouldLockAe = isAeAfLocked && !pendingAeLockAfterFocus && !isActivelyDraggingEv
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, shouldLockAe)
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             val iso = isoRange?.let { currentManualParams.iso.coerceIn(it.lower, it.upper) }
@@ -552,7 +899,7 @@ class ProCamera2Controller(private val context: Context) {
                     override fun onConfigured(session: CameraCaptureSession) {
                         captureSession = session
                         try {
-                            session.setRepeatingRequest(builder.build(), null, bgHandler)
+                            session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, bgHandler)
                             recorder.start()
                         } catch (e: Exception) {
                             onError("Video start failed: ${e.message}")
@@ -590,6 +937,7 @@ class ProCamera2Controller(private val context: Context) {
     }
 
     fun closeCamera() {
+        cancelFocusTimers()
         try {
             captureSession?.close()
             captureSession = null

@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.util.Size
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.luminapro.camera.ai.AiVisionAnalyzer
@@ -22,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -37,21 +39,59 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private var lastAutoCaptureTimeMs: Long = 0L
     private var recordingTimerJob: Job? = null
+    private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
+    private var onPreviewGeometryReady: ((Size, Int) -> Unit)? = null
+
+    private var evSwipeFloatAccumulator: Float = 0f
 
     init {
         refreshGallery()
+        cameraController.onLiveTelemetry = { telemetry ->
+            _uiState.update { s ->
+                val fe = s.focusExposure
+                val resolvedStatus = when {
+                    fe.isAeAfLocked -> FocusStatus.LOCKED
+                    else -> telemetry.focusStatus
+                }
+                s.copy(
+                    focusExposure = fe.copy(
+                        focusStatus = resolvedStatus,
+                        liveIso = telemetry.iso,
+                        liveExposureNs = telemetry.exposureTimeNs
+                    )
+                )
+            }
+        }
     }
 
-    fun onSurfaceAvailable(surfaceTexture: SurfaceTexture) {
+    fun onSurfaceAvailable(
+        surfaceTexture: SurfaceTexture,
+        onGeometryReady: (previewSize: Size, sensorOrientation: Int) -> Unit = { _, _ -> }
+    ) {
         activeSurfaceTexture = surfaceTexture
+        onPreviewGeometryReady = onGeometryReady
         val s = _uiState.value
         cameraController.openCamera(
             surfaceTexture = surfaceTexture,
             front = s.isFrontCamera,
             useMaxSensor = s.useMaxSensorArea,
-            onReady = { caps ->
-                _uiState.update { it.copy(capabilities = caps) }
+            onReady = { caps, previewSize, sensorOri ->
+                evSwipeFloatAccumulator = 0f
+                _uiState.update {
+                    it.copy(
+                        capabilities = caps,
+                        focusExposure = it.focusExposure.copy(
+                            evMin = caps.evMin,
+                            evMax = caps.evMax,
+                            evStep = caps.evStep,
+                            evIndex = 0,
+                            isAeAfLocked = false,
+                            isVisible = false
+                        )
+                    )
+                }
+                onGeometryReady(previewSize, sensorOri)
             },
             onError = { msg -> showToast(msg) }
         )
@@ -104,14 +144,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleMaxSensorArea() {
         val next = !_uiState.value.useMaxSensorArea
         _uiState.update { it.copy(useMaxSensorArea = next) }
-        activeSurfaceTexture?.let { onSurfaceAvailable(it) }
+        activeSurfaceTexture?.let { st ->
+            onSurfaceAvailable(st, onPreviewGeometryReady ?: { _, _ -> })
+        }
         showToast(if (next) "Full Sensor Area Active" else "Binned Sensor Mode")
     }
 
     fun toggleCameraFacing() {
         val next = !_uiState.value.isFrontCamera
-        _uiState.update { it.copy(isFrontCamera = next, lockedPersonId = null, zoomRatio = 1f) }
-        activeSurfaceTexture?.let { onSurfaceAvailable(it) }
+        _uiState.update {
+            it.copy(
+                isFrontCamera = next,
+                lockedPersonId = null,
+                zoomRatio = 1f,
+                focusExposure = it.focusExposure.copy(isVisible = false, isAeAfLocked = false, evIndex = 0)
+            )
+        }
+        activeSurfaceTexture?.let { st ->
+            onSurfaceAvailable(st, onPreviewGeometryReady ?: { _, _ -> })
+        }
     }
 
     fun setZoom(zoom: Float) {
@@ -156,21 +207,156 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateManualParams(params: ProManualParams) {
-        _uiState.update { it.copy(manualParams = params) }
+        evSwipeFloatAccumulator = params.evCompensation.toFloat()
+        _uiState.update {
+            it.copy(
+                manualParams = params,
+                focusExposure = it.focusExposure.copy(evIndex = params.evCompensation)
+            )
+        }
         cameraController.updateControls(manualParams = params)
     }
 
-    fun onViewfinderTap(nx: Float, ny: Float) {
-        val people = _uiState.value.trackedPeople
-        val hitPerson = people.firstOrNull { it.normalizedBox.contains(nx, ny) }
-        if (hitPerson != null) {
-            val newLock = if (_uiState.value.lockedPersonId == hitPerson.trackingId) null else hitPerson.trackingId
-            _uiState.update { it.copy(lockedPersonId = newLock) }
-            cameraController.updatePersonFocusLock(if (newLock != null) hitPerson.normalizedBox else null)
-            showToast(if (newLock != null) "Person Focus Locked (Tracking)" else "Person Focus Unlocked")
-        } else {
-            _uiState.update { it.copy(lockedPersonId = null) }
-            cameraController.triggerTapFocus(nx, ny)
+    fun onTapToFocus(nx: Float, ny: Float) {
+        val state = _uiState.value
+        if (state.mode == CaptureMode.CINEMATIC_VIDEO) {
+            val hitPerson = state.trackedPeople.firstOrNull { it.normalizedBox.contains(nx, ny) }
+            if (hitPerson != null) {
+                val newLock = if (state.lockedPersonId == hitPerson.trackingId) null else hitPerson.trackingId
+                _uiState.update { it.copy(lockedPersonId = newLock) }
+                cameraController.updatePersonFocusLock(if (newLock != null) hitPerson.normalizedBox else null)
+                showToast(if (newLock != null) "Person Focus Locked (Tracking)" else "Person Focus Unlocked")
+                return
+            }
+        }
+
+        evSwipeFloatAccumulator = 0f
+        _uiState.update { s ->
+            s.copy(
+                lockedPersonId = null,
+                manualParams = s.manualParams.copy(autoExposure = true, evCompensation = 0, manualFocusDistance = null),
+                focusExposure = s.focusExposure.copy(
+                    normalizedX = nx,
+                    normalizedY = ny,
+                    isVisible = true,
+                    isAeAfLocked = false,
+                    focusStatus = FocusStatus.FOCUSING,
+                    evIndex = 0,
+                    isDraggingExposure = false,
+                    interactionId = s.focusExposure.interactionId + 1L
+                )
+            )
+        }
+        cameraController.triggerTapToFocus(nx, ny, resetEv = true)
+        scheduleFocusReticleFade()
+    }
+
+    fun onLongPressAeAfLock(nx: Float, ny: Float) {
+        focusFadeJob?.cancel()
+        val currentEv = _uiState.value.focusExposure.evIndex
+        evSwipeFloatAccumulator = currentEv.toFloat()
+
+        _uiState.update { s ->
+            s.copy(
+                lockedPersonId = null,
+                manualParams = s.manualParams.copy(autoExposure = true, manualFocusDistance = null),
+                focusExposure = s.focusExposure.copy(
+                    normalizedX = nx,
+                    normalizedY = ny,
+                    isVisible = true,
+                    isAeAfLocked = true,
+                    focusStatus = FocusStatus.LOCKED,
+                    isDraggingExposure = false,
+                    interactionId = s.focusExposure.interactionId + 1L
+                )
+            )
+        }
+        cameraController.triggerAeAfLock(nx, ny)
+        showToast("AE/AF LOCK — Drag up/down for Exposure")
+    }
+
+    fun onExposureSwipeDelta(deltaYNormalized: Float, anchorX: Float, anchorY: Float) {
+        focusFadeJob?.cancel()
+        val fe = _uiState.value.focusExposure
+        val totalRange = (fe.evMax - fe.evMin).coerceAtLeast(1)
+
+        val evDelta = (-deltaYNormalized / 0.48f) * totalRange.toFloat()
+        evSwipeFloatAccumulator = (evSwipeFloatAccumulator + evDelta)
+            .coerceIn(fe.evMin.toFloat(), fe.evMax.toFloat())
+
+        val newEvIndex = evSwipeFloatAccumulator.roundToInt().coerceIn(fe.evMin, fe.evMax)
+        val reticleX = if (fe.isVisible) fe.normalizedX else anchorX
+        val reticleY = if (fe.isVisible) fe.normalizedY else anchorY
+
+        val evChanged = (newEvIndex != fe.evIndex)
+        _uiState.update { s ->
+            s.copy(
+                manualParams = s.manualParams.copy(autoExposure = true, evCompensation = newEvIndex),
+                focusExposure = s.focusExposure.copy(
+                    normalizedX = reticleX,
+                    normalizedY = reticleY,
+                    isVisible = true,
+                    evIndex = newEvIndex,
+                    isDraggingExposure = true,
+                    interactionId = s.focusExposure.interactionId + 1L
+                )
+            )
+        }
+
+        if (evChanged || !fe.isDraggingExposure) {
+            cameraController.setExposureCompensationFromSwipe(newEvIndex, isActivelyDragging = true)
+        }
+    }
+
+    fun onExposureSwipeEnd() {
+        val fe = _uiState.value.focusExposure
+        if (!fe.isDraggingExposure) return
+
+        _uiState.update { s ->
+            s.copy(
+                focusExposure = s.focusExposure.copy(
+                    isDraggingExposure = false,
+                    interactionId = s.focusExposure.interactionId + 1L
+                )
+            )
+        }
+        cameraController.setExposureCompensationFromSwipe(fe.evIndex, isActivelyDragging = false)
+        if (!fe.isAeAfLocked) {
+            scheduleFocusReticleFade()
+        }
+    }
+
+    fun unlockAeAfLock() {
+        focusFadeJob?.cancel()
+        evSwipeFloatAccumulator = 0f
+        _uiState.update { s ->
+            s.copy(
+                manualParams = s.manualParams.copy(evCompensation = 0),
+                focusExposure = s.focusExposure.copy(
+                    isVisible = false,
+                    isAeAfLocked = false,
+                    focusStatus = FocusStatus.IDLE,
+                    evIndex = 0,
+                    isDraggingExposure = false
+                )
+            )
+        }
+        cameraController.unlockAeAfLock()
+        showToast("AE/AF Unlocked")
+    }
+
+    private fun scheduleFocusReticleFade() {
+        focusFadeJob?.cancel()
+        focusFadeJob = viewModelScope.launch {
+            delay(4200L)
+            _uiState.update { s ->
+                val fe = s.focusExposure
+                if (!fe.isAeAfLocked && !fe.isDraggingExposure) {
+                    s.copy(focusExposure = fe.copy(isVisible = false))
+                } else {
+                    s
+                }
+            }
         }
     }
 
@@ -195,7 +381,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
 
                 val locked = people.firstOrNull { it.isLocked }
-                if (locked != null) {
+                if (locked != null && !state.focusExposure.isAeAfLocked) {
                     cameraController.updatePersonFocusLock(locked.normalizedBox)
                 }
 

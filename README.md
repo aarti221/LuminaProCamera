@@ -1,20 +1,13 @@
-# Lumina Pro Camera (Android — Kotlin + Camera2 + C++17 NDK)
+# Lumina Pro Camera v2 (Part 1 — Pro Hardware Focus & Exposure Engine)
 
-An Apple iOS + Xiaomi Leica inspired native Android computational camera app featuring real hardware-level multi-frame processing.
+Native Android Camera2 + Kotlin Jetpack Compose + C++17 NDK camera app inspired by Apple iOS & Xiaomi Leica.
 
-## Key Features
-- **True 20-Frame 8K Super-Resolution (`SUPER-RES 8K`):** Captures 8, 12, or 20 real frames from Camera2 (with ISP artificial sharpening disabled), picks the sharpest reference via Laplacian variance, runs multi-scale sub-pixel alignment + Huber anti-ghosting accumulation onto a 2x super-resolution grid in C++17 NDK, and restores micro-detail via unsharp deconvolution.
-- **8-Frame Pro Portrait (`PORTRAIT 8F`):** Captures **4 high-resolution detail frames** + **4 focus-bracket depth frames**, runs ML Kit person segmentation, refines stray hair strands using a C++ **Guided Edge-Aware Alpha Matting** filter, and renders physical circular disc bokeh (`f/1.4–f/16`) with specular highlight bloom.
-- **Full Sensor Readout (`MAX MP`):** Enables `SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION` on supported Android 12+ sensors.
-- **RAW DNG, HEIC & JPEG Export:** True `DngCreator` RAW `.dng`, `HeifWriter` `.heic`, and high-quality `.jpg` saved directly to `DCIM/LuminaPro`.
-- **Cinematic Video (`CINEMATIC`):** Custom bitrate (`35–200 Mbps` HEVC), flat **Log Tone Curve**, and **Tap-to-Lock Person Tracking Focus** that continuously updates Camera2 `CONTROL_AF_REGIONS` as the subject or camera moves.
-- **AI Composition Auto-Shutter (`AI COMP`):** Scores live Rule-of-Thirds alignment, horizon roll angle, and exposure balance, automatically firing the shutter at peak composition.
-- **Adaptive Gallery & Color Grading Studio:** Uses Material 3 `WindowWidthSizeClass` (phones, foldables, tablets) with real-time C++ color grading sliders, Leica/Apple LUTs, Before/After toggle, and 6x pinch-to-zoom inspection.
+## What's New in Part 1 (`v2`)
+- **True Hardware Tap-to-Focus & Spot Metering:** Accurately maps screen taps through sensor orientation (90°/270°/mirroring) into Camera2 `SENSOR_INFO_ACTIVE_ARRAY_SIZE`, firing real `CONTROL_AF_TRIGGER_START` + `CONTROL_AE_PRECAPTURE_TRIGGER_START`.
+- **Tap & Hold for `AE/AF LOCK`:** Long-press (430ms) anywhere on the viewfinder triggers haptic feedback, an Apple-style double-pulse lock reticle, and a top `AE/AF LOCK` pill that genuinely locks physical lens focus and `CONTROL_AE_LOCK` in Camera2 hardware.
+- **Swipe Up / Down Live Exposure Slider:** Slide your finger up or down right on the viewfinder (after tapping, while holding, or directly) to smoothly adjust hardware `CONTROL_AE_EXPOSURE_COMPENSATION` across your sensor's full EV range with an animated Sun Slider + live EV badge. When `AE/AF LOCK` is active, exposure smoothly settles to your chosen brightness and re-locks hardware AE automatically.
+- **Aspect-Ratio-Correct Viewfinder + Live Telemetry:** Undistorted center-crop `TextureView` preview and real-time `ISO • Shutter • EV` readout directly from Camera2 `TotalCaptureResult`.
 
-## Build Your APK Automatically on GitHub Actions (No Android Studio Needed)
-1. Unzip `LuminaProCamera_Android.zip`.
-2. Create a new repository on GitHub (e.g., `lumina-pro-camera`).
-3. Upload all extracted files (make sure the `.github/workflows/build-android.yml` folder is included!) to the `main` branch.
-4. Go to your GitHub repo -> **Actions** tab -> click **Build Lumina Pro Camera APK**.
-5. Wait ~3–5 minutes for Gradle + Android NDK to compile the native C++ library and APK.
-6. Under **Artifacts**, download **`LuminaProCamera-debug-apk`** and install it on your Android 10+ phone!
+## Build on GitHub Actions
+1. Unzip `LuminaProCamera_Android-v2.zip` and replace all files in your GitHub repo's `main` branch.
+2. Open **Actions -> Build Lumina Pro Camera APK** and download the compiled `LuminaProCamera-debug-apk` artifact.

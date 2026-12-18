@@ -1,18 +1,24 @@
 package com.luminapro.camera.ui
 
 import android.content.Context
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.util.Size as AndroidSize
 import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -28,9 +34,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,6 +51,39 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sin
+
+private fun applyCenterCropTransform(
+    textureView: TextureView,
+    previewSize: AndroidSize,
+    sensorOrientation: Int
+) {
+    val viewW = textureView.width.toFloat()
+    val viewH = textureView.height.toFloat()
+    if (viewW <= 0f || viewH <= 0f) return
+
+    val isRotated = (sensorOrientation == 90 || sensorOrientation == 270)
+    val bufferW = if (isRotated) previewSize.height.toFloat() else previewSize.width.toFloat()
+    val bufferH = if (isRotated) previewSize.width.toFloat() else previewSize.height.toFloat()
+
+    val viewAspect = viewW / viewH
+    val bufferAspect = bufferW / bufferH
+
+    var scaleX = 1f
+    var scaleY = 1f
+    if (bufferAspect > viewAspect) {
+        scaleX = bufferAspect / viewAspect
+    } else {
+        scaleY = viewAspect / bufferAspect
+    }
+
+    val matrix = Matrix()
+    matrix.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f)
+    textureView.setTransform(matrix)
+}
 
 @Composable
 fun CameraScreen(
@@ -49,10 +92,30 @@ fun CameraScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
 
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
-    var tapIndicator by remember { mutableStateOf<Offset?>(null) }
     var rollDegrees by remember { mutableFloatStateOf(0f) }
+
+    val reticleScale = remember { Animatable(1f) }
+    val fe = state.focusExposure
+
+    LaunchedEffect(fe.interactionId, fe.isAeAfLocked) {
+        if (fe.isVisible) {
+            reticleScale.snapTo(if (fe.isAeAfLocked) 1.48f else 1.28f)
+            reticleScale.animateTo(
+                targetValue = 1.0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                )
+            )
+            if (fe.isAeAfLocked) {
+                reticleScale.animateTo(1.14f, animationSpec = spring(stiffness = Spring.StiffnessMedium))
+                reticleScale.animateTo(1.0f, animationSpec = spring(stiffness = Spring.StiffnessMedium))
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -83,13 +146,6 @@ fun CameraScreen(
         }
     }
 
-    LaunchedEffect(tapIndicator) {
-        if (tapIndicator != null) {
-            delay(1300L)
-            tapIndicator = null
-        }
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -99,11 +155,70 @@ fun CameraScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        tapIndicator = offset
-                        val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
-                        viewModel.onViewfinderTap(nx, ny)
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = down.position
+                        val downTimeMs = System.currentTimeMillis()
+                        val viewW = size.width.toFloat().coerceAtLeast(1f)
+                        val viewH = size.height.toFloat().coerceAtLeast(1f)
+                        val startNx = (downPos.x / viewW).coerceIn(0.03f, 0.97f)
+                        val startNy = (downPos.y / viewH).coerceIn(0.05f, 0.95f)
+
+                        var longPressTriggered = false
+                        var isDraggingEv = false
+                        var prevY = downPos.y
+                        val touchSlopPx = 18f
+                        val longPressThresholdMs = 430L
+
+                        while (true) {
+                            val event = withTimeoutOrNull(45L) { awaitPointerEvent() }
+                            val now = System.currentTimeMillis()
+
+                            if (event == null) {
+                                if (!longPressTriggered && !isDraggingEv && (now - downTimeMs) >= longPressThresholdMs) {
+                                    longPressTriggered = true
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.onLongPressAeAfLock(startNx, startNy)
+                                }
+                                continue
+                            }
+
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (isDraggingEv) {
+                                    viewModel.onExposureSwipeEnd()
+                                } else if (!longPressTriggered) {
+                                    viewModel.onTapToFocus(startNx, startNy)
+                                }
+                                break
+                            }
+
+                            val curPos = change.position
+                            val totalDx = curPos.x - downPos.x
+                            val totalDy = curPos.y - downPos.y
+                            val totalDist = hypot(totalDx, totalDy)
+
+                            if (!isDraggingEv) {
+                                if (abs(totalDy) > touchSlopPx && abs(totalDy) >= abs(totalDx) * 0.85f) {
+                                    isDraggingEv = true
+                                    prevY = curPos.y
+                                    val deltaNorm = totalDy / viewH
+                                    viewModel.onExposureSwipeDelta(deltaNorm, startNx, startNy)
+                                    change.consume()
+                                } else if (!longPressTriggered && totalDist <= touchSlopPx && (now - downTimeMs) >= longPressThresholdMs) {
+                                    longPressTriggered = true
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.onLongPressAeAfLock(startNx, startNy)
+                                }
+                            } else {
+                                val stepDy = curPos.y - prevY
+                                if (abs(stepDy) > 0.5f) {
+                                    prevY = curPos.y
+                                    viewModel.onExposureSwipeDelta(stepDy / viewH, startNx, startNy)
+                                    change.consume()
+                                }
+                            }
+                        }
                     }
                 }
         ) {
@@ -113,9 +228,17 @@ fun CameraScreen(
                     TextureView(ctx).apply {
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                viewModel.onSurfaceAvailable(st)
+                                viewModel.onSurfaceAvailable(st) { previewSize, sensorOri ->
+                                    post { applyCenterCropTransform(this@apply, previewSize, sensorOri) }
+                                }
                             }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                applyCenterCropTransform(
+                                    this@apply,
+                                    viewModel.cameraController.getPreviewSize(),
+                                    viewModel.cameraController.getSensorOrientation()
+                                )
+                            }
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                 viewModel.onSurfaceDestroyed()
                                 return true
@@ -147,7 +270,7 @@ fun CameraScreen(
 
                 state.trackedPeople.forEach { person ->
                     val rect = person.normalizedBox
-                    val boxColor = if (person.isLocked) AppleGold else Color.White.copy(alpha = 0.65f)
+                    val boxColor = if (person.isLocked) AppleGold else Color.White.copy(alpha = 0.6f)
                     val strokeW = if (person.isLocked) 5f else 2.5f
                     drawRect(
                         color = boxColor,
@@ -157,12 +280,101 @@ fun CameraScreen(
                     )
                 }
 
-                tapIndicator?.let { pt ->
+                if (fe.isVisible) {
+                    val cx = fe.normalizedX * w
+                    val cy = fe.normalizedY * h
+                    val boxSize = 148f * reticleScale.value
+                    val half = boxSize / 2f
+
+                    val reticleColor = when {
+                        fe.isAeAfLocked -> AppleGold
+                        fe.focusStatus == FocusStatus.FOCUSED -> AppleGold
+                        fe.focusStatus == FocusStatus.FAILED -> LeicaRed
+                        else -> AppleGold.copy(alpha = 0.9f)
+                    }
+
+                    if (fe.isAeAfLocked) {
+                        val outerPad = 14f
+                        drawRect(
+                            color = AppleGold.copy(alpha = 0.55f),
+                            topLeft = Offset(cx - half - outerPad, cy - half - outerPad),
+                            size = Size(boxSize + outerPad * 2f, boxSize + outerPad * 2f),
+                            style = Stroke(width = 2.5f)
+                        )
+                    }
+
                     drawRect(
+                        color = reticleColor,
+                        topLeft = Offset(cx - half, cy - half),
+                        size = Size(boxSize, boxSize),
+                        style = Stroke(width = if (fe.isAeAfLocked) 4f else 3f)
+                    )
+
+                    val tickLen = 14f
+                    drawLine(reticleColor, Offset(cx, cy - half), Offset(cx, cy - half + tickLen), strokeWidth = 3f)
+                    drawLine(reticleColor, Offset(cx, cy + half), Offset(cx, cy + half - tickLen), strokeWidth = 3f)
+                    drawLine(reticleColor, Offset(cx - half, cy), Offset(cx - half + tickLen, cy), strokeWidth = 3f)
+                    drawLine(reticleColor, Offset(cx + half, cy), Offset(cx + half - tickLen, cy), strokeWidth = 3f)
+
+                    if (fe.isAeAfLocked) {
+                        drawCircle(color = AppleGold, radius = 5f, center = Offset(cx, cy))
+                    }
+
+                    val placeOnLeft = (cx + half + 90f) > w
+                    val sliderX = if (placeOnLeft) cx - half - 46f else cx + half + 46f
+                    val trackHalfH = 128f
+                    val trackTop = (cy - trackHalfH).coerceIn(110f, h - 260f)
+                    val trackBottom = (trackTop + trackHalfH * 2f).coerceAtMost(h - 140f)
+                    val sunY = trackBottom - fe.evNormalized * (trackBottom - trackTop)
+
+                    val railAlpha = if (fe.isDraggingExposure || fe.evIndex != 0) 0.92f else 0.42f
+                    val sunRadius = 15f
+                    val gap = sunRadius + 14f
+
+                    if (sunY - gap > trackTop) {
+                        drawLine(
+                            color = AppleGold.copy(alpha = railAlpha),
+                            start = Offset(sliderX, trackTop),
+                            end = Offset(sliderX, sunY - gap),
+                            strokeWidth = 3f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                    if (sunY + gap < trackBottom) {
+                        drawLine(
+                            color = AppleGold.copy(alpha = railAlpha),
+                            start = Offset(sliderX, sunY + gap),
+                            end = Offset(sliderX, trackBottom),
+                            strokeWidth = 3f,
+                            cap = StrokeCap.Round
+                        )
+                    }
+
+                    drawExposureSunIcon(
+                        center = Offset(sliderX, sunY),
+                        radius = sunRadius,
+                        color = AppleGold
+                    )
+                }
+            }
+
+            if (fe.isVisible && (fe.isDraggingExposure || fe.evIndex != 0 || fe.isAeAfLocked)) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 156.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xCC0D1017))
+                        .border(1.dp, AppleGold.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                ) {
+                    val evText = String.format("%+.1f EV", fe.evStops)
+                    val prefix = if (fe.isAeAfLocked) "AE/AF LOCK • " else ""
+                    Text(
+                        text = "$prefix$evText",
                         color = AppleGold,
-                        topLeft = Offset(pt.x - 64f, pt.y - 64f),
-                        size = Size(128f, 128f),
-                        style = Stroke(width = 3.5f)
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold
                     )
                 }
             }
@@ -234,6 +446,23 @@ fun CameraScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (fe.isAeAfLocked) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(AppleGold)
+                            .clickable { viewModel.unlockAeAfLock() }
+                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "AE/AF LOCK  ✕",
+                            color = Color.Black,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+
                 PillToggle(
                     label = state.colorProfile.label,
                     active = state.colorProfile != ColorProfile.APPLE_NATURAL,
@@ -241,9 +470,29 @@ fun CameraScreen(
                     onClick = { viewModel.cycleColorProfile() }
                 )
 
+                val isoLabel = fe.liveIso?.let { "ISO $it" } ?: "ISO --"
+                val shutterLabel = fe.liveExposureNs?.let { ns ->
+                    val denom = (1_000_000_000.0 / ns.coerceAtLeast(1L)).toInt()
+                    if (denom >= 1) "1/${denom}s" else String.format("%.1fs", ns / 1e9)
+                } ?: "--"
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(GlassSurface)
+                        .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "$isoLabel • $shutterLabel • ${String.format("%+.1fEV", fe.evStops)}",
+                        color = Color.White.copy(alpha = 0.88f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
                 if (state.lockedPersonId != null) {
                     PillToggle(
-                        label = "FOCUS LOCKED: PERSON ✕",
+                        label = "PERSON LOCK ✕",
                         active = true,
                         accent = AppleGold,
                         onClick = { viewModel.clearPersonLock() }
@@ -323,7 +572,7 @@ fun CameraScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 124.dp)
+                    .padding(top = 118.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(Color(0xDD11141C))
                     .border(1.dp, AppleGold.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
@@ -406,6 +655,8 @@ fun CameraScreen(
             AnimatedVisibility(visible = state.showProDrawer || state.mode == CaptureMode.PRO) {
                 ProManualControlsBar(
                     params = state.manualParams,
+                    evMin = state.capabilities.evMin,
+                    evMax = state.capabilities.evMax,
                     onUpdate = { viewModel.updateManualParams(it) }
                 )
             }
@@ -531,6 +782,24 @@ fun CameraScreen(
     }
 }
 
+private fun DrawScope.drawExposureSunIcon(center: Offset, radius: Float, color: Color) {
+    drawCircle(color = color, radius = radius * 0.48f, center = center)
+    val innerR = radius * 0.70f
+    val outerR = radius * 1.15f
+    for (i in 0 until 8) {
+        val angleRad = Math.toRadians((i * 45).toDouble())
+        val cosA = cos(angleRad).toFloat()
+        val sinA = sin(angleRad).toFloat()
+        drawLine(
+            color = color,
+            start = Offset(center.x + cosA * innerR, center.y + sinA * innerR),
+            end = Offset(center.x + cosA * outerR, center.y + sinA * outerR),
+            strokeWidth = 3f,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
 @Composable
 private fun PillToggle(
     label: String,
@@ -558,8 +827,13 @@ private fun PillToggle(
 @Composable
 private fun ProManualControlsBar(
     params: ProManualParams,
+    evMin: Int,
+    evMax: Int,
     onUpdate: (ProManualParams) -> Unit
 ) {
+    val safeMin = evMin.toFloat()
+    val safeMax = max(evMin + 1, evMax).toFloat()
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -590,9 +864,9 @@ private fun ProManualControlsBar(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("EV", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp, modifier = Modifier.width(34.dp))
                 Slider(
-                    value = params.evCompensation.toFloat(),
+                    value = params.evCompensation.toFloat().coerceIn(safeMin, safeMax),
                     onValueChange = { onUpdate(params.copy(evCompensation = it.toInt())) },
-                    valueRange = -6f..6f,
+                    valueRange = safeMin..safeMax,
                     modifier = Modifier.weight(1f),
                     colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
                 )

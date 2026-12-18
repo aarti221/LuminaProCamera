@@ -32,6 +32,38 @@ enum class FlashSetting(val label: String) {
     ON("ON")
 }
 
+enum class FocusStatus(val label: String) {
+    IDLE("AUTO"),
+    FOCUSING("FOCUSING"),
+    FOCUSED("FOCUSED"),
+    LOCKED("AE/AF LOCK"),
+    FAILED("AF SEARCH")
+}
+
+data class FocusExposureState(
+    val normalizedX: Float = 0.5f,
+    val normalizedY: Float = 0.5f,
+    val isVisible: Boolean = false,
+    val isAeAfLocked: Boolean = false,
+    val focusStatus: FocusStatus = FocusStatus.IDLE,
+    val evIndex: Int = 0,
+    val evMin: Int = -12,
+    val evMax: Int = 12,
+    val evStep: Float = 1f / 3f,
+    val isDraggingExposure: Boolean = false,
+    val liveIso: Int? = null,
+    val liveExposureNs: Long? = null,
+    val interactionId: Long = 0L
+) {
+    val evStops: Float
+        get() = evIndex * evStep
+
+    val evNormalized: Float
+        get() = if (evMax > evMin) {
+            ((evIndex - evMin).toFloat() / (evMax - evMin).toFloat()).coerceIn(0f, 1f)
+        } else 0.5f
+}
+
 data class ProManualParams(
     val autoExposure: Boolean = true,
     val iso: Int = 200,
@@ -85,7 +117,10 @@ data class HardwareCapabilities(
     val supports10BitLog: Boolean = false,
     val maxSensorMegapixels: Float = 12f,
     val minZoom: Float = 1.0f,
-    val maxZoom: Float = 8.0f
+    val maxZoom: Float = 8.0f,
+    val evMin: Int = -12,
+    val evMax: Int = 12,
+    val evStep: Float = 1f / 3f
 )
 
 data class CameraUiState(
@@ -107,6 +142,7 @@ data class CameraUiState(
     val showGrid: Boolean = true,
     val showProDrawer: Boolean = false,
     val manualParams: ProManualParams = ProManualParams(),
+    val focusExposure: FocusExposureState = FocusExposureState(),
     val trackedPeople: List<TrackedPerson> = emptyList(),
     val lockedPersonId: Int? = null,
     val isProcessing: Boolean = false,
