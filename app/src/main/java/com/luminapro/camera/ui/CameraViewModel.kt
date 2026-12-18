@@ -86,6 +86,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var focusRackJob: Job? = null
     @Volatile
     private var stopLongExposureEarly: Boolean = false
+    private var starShotTimerJob: Job? = null
+    @Volatile
+    private var stopStarShotEarly: Boolean = false
     private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var pipSurfaceTexture: SurfaceTexture? = null
@@ -2809,7 +2812,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 var mergedCount = 0
-                val sharpnessFloor = bestScore * 0.42 // automatically drop severely hand-shaken outliers!
+                val sharpnessFloor = bestScore * 0.55 // automatically drop severely hand-shaken outliers!
 
                 for ((step, idx) in order.withIndex()) {
                     val frame = capturedFrames[idx]
@@ -2860,8 +2863,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val finalized = NativeImageEngine.nativeFinalizeNightSession(
                     sessionHandle = sessionHandle,
                     outputBitmap = outBitmap,
-                    shadowLift = if (profile == NightProfile.TRIPOD_ASTRO) 0.68f else 0.54f,
-                    chromaDenoiseStrength = 0.78f
+                    shadowLift = if (profile == NightProfile.TRIPOD_ASTRO) 0.64f else 0.50f,
+                    chromaDenoiseStrength = 0.90f
                 )
 
                 NativeImageEngine.nativeDestroyNightSession(sessionHandle)
@@ -3200,6 +3203,251 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             stage = bordered
         }
         return stage
+    }
+
+
+    fun toggleStarShotMode() {
+        val next = !_uiState.value.starShot.enabled
+        _uiState.update { s ->
+            s.copy(
+                mode = if (next) CaptureMode.NIGHT else s.mode,
+                starShot = s.starShot.copy(enabled = next)
+            )
+        }
+        persistSettingsNow()
+        showToast(
+            if (next) "Star Shot ON (${formatStarTimerSec(_uiState.value.starShot.targetDurationSec)})"
+            else "Star Shot OFF"
+        )
+    }
+
+    fun setStarShotDurationSeconds(seconds: Int) {
+        val clamped = seconds.coerceIn(10, 300)
+        _uiState.update { it.copy(starShot = it.starShot.copy(targetDurationSec = clamped)) }
+        persistSettingsNow()
+        showToast("Star Shot Timer: ${formatStarTimerSec(clamped)}")
+    }
+
+    fun toggleStarShotAlignment() {
+        val next = !_uiState.value.starShot.starAlignEnabled
+        _uiState.update { it.copy(starShot = it.starShot.copy(starAlignEnabled = next)) }
+        persistSettingsNow()
+        showToast(if (next) "Sub-Pixel Star Alignment ON" else "Fixed Tripod Stack (Alignment OFF)")
+    }
+
+    fun stopStarShotEarlyNow() {
+        if (_uiState.value.starShot.isCapturing) {
+            stopStarShotEarly = true
+            showToast("Finishing Star Shot stack...")
+        }
+    }
+
+    private fun formatStarTimerSec(sec: Int): String {
+        val s = sec.coerceIn(0, 300)
+        return if (s >= 60) {
+            val m = s / 60
+            val rem = s % 60
+            if (rem == 0) "${m}m" else "${m}m ${rem}s"
+        } else {
+            "${s}s"
+        }
+    }
+
+    private fun hasSafeFreeStorageMb(minFreeMb: Long = 150L): Boolean {
+        return try {
+            val usable = getApplication<Application>().cacheDir.usableSpace
+            (usable / (1024L * 1024L)) >= minFreeMb
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    fun runNightStarShotSession() {
+        if (!hasSafeFreeStorageMb(150L)) {
+            showToast("Low free storage — free at least 150MB before Star Shot")
+            return
+        }
+        val initialState = _uiState.value
+        val totalSec = initialState.starShot.targetDurationSec.coerceIn(10, 300)
+        val alignStars = initialState.starShot.starAlignEnabled
+        stopStarShotEarly = false
+        starShotTimerJob?.cancel()
+
+        viewModelScope.launch(Dispatchers.Default) {
+            val startMs = System.currentTimeMillis()
+            val deadlineMs = startMs + totalSec * 1000L
+            val burstTempDir = File(getApplication<Application>().cacheDir, "star_shot_${startMs}")
+            if (!burstTempDir.exists()) burstTempDir.mkdirs()
+
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingTitle = "Star Shot · 0/${formatStarTimerSec(totalSec)}",
+                    processingSubtitle = "Keep phone locked on tripod • Tap Shutter to finish early",
+                    processingProgress = 0.02f,
+                    starShot = it.starShot.copy(
+                        isCapturing = true,
+                        elapsedSec = 0,
+                        remainingSec = totalSec,
+                        framesStacked = 0
+                    )
+                )
+            }
+
+            starShotTimerJob = viewModelScope.launch {
+                while (isActive && !stopStarShotEarly) {
+                    val now = System.currentTimeMillis()
+                    val elapsed = ((now - startMs) / 1000L).toInt().coerceIn(0, totalSec)
+                    val remaining = ((deadlineMs - now + 999L) / 1000L).toInt().coerceIn(0, totalSec)
+                    _uiState.update { st ->
+                        st.copy(
+                            processingTitle = "Star Shot · ${formatStarTimerSec(elapsed)} / ${formatStarTimerSec(totalSec)}",
+                            processingProgress = 0.03f + 0.72f * (elapsed.toFloat() / totalSec.coerceAtLeast(1).toFloat()),
+                            starShot = st.starShot.copy(
+                                elapsedSec = elapsed,
+                                remainingSec = remaining
+                            )
+                        )
+                    }
+                    if (now >= deadlineMs) break
+                    delay(500L)
+                }
+            }
+
+            var sessionHandle = 0L
+            var refProxy: Bitmap? = null
+            var outW = 0
+            var outH = 0
+            var stackedFrames = 0
+
+            try {
+                while (System.currentTimeMillis() < deadlineMs && !stopStarShotEarly) {
+                    val frame = cameraController.captureSingleFastBurstFrame(maxDecodeDimension = 3200)
+                    if (frame != null) {
+                        try {
+                            if (sessionHandle == 0L) {
+                                outW = frame.width
+                                outH = frame.height
+                                sessionHandle = NativeImageEngine.nativeCreateNightSession(outW, outH)
+                                if (sessionHandle == 0L) break
+                                if (alignStars) {
+                                    val pw = 640
+                                    val ph = ((640f * frame.height) / frame.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(160)
+                                    refProxy = Bitmap.createScaledBitmap(frame, pw, ph, true)
+                                }
+                                NativeImageEngine.nativeAccumulateNightFrame(sessionHandle, frame, 0f, 0f, 1.0f, true)
+                                stackedFrames++
+                            } else {
+                                var dx = 0f
+                                var dy = 0f
+                                val rp = refProxy
+                                if (alignStars && rp != null) {
+                                    val curProxy = Bitmap.createScaledBitmap(frame, rp.width, rp.height, true)
+                                    val shiftXY = FloatArray(2)
+                                    NativeImageEngine.nativeEstimateGradientShift(rp, curProxy, shiftXY)
+                                    curProxy.recycle()
+                                    dx = shiftXY[0] * (frame.width.toFloat() / rp.width.toFloat())
+                                    dy = shiftXY[1] * (frame.height.toFloat() / rp.height.toFloat())
+                                }
+                                NativeImageEngine.nativeAccumulateNightFrame(sessionHandle, frame, dx, dy, 1.0f, false)
+                                stackedFrames++
+                            }
+                            _uiState.update { st ->
+                                st.copy(
+                                    processingSubtitle = "$stackedFrames frames stacked • ${if (alignStars) "Star-Aligned" else "Fixed Tripod"} • Tap Shutter to finish",
+                                    starShot = st.starShot.copy(framesStacked = stackedFrames)
+                                )
+                            }
+                        } finally {
+                            if (!frame.isRecycled) frame.recycle()
+                        }
+                    }
+                    delay(350L)
+                }
+            } finally {
+                stopStarShotEarly = false
+                starShotTimerJob?.cancel()
+                starShotTimerJob = null
+                refProxy?.let { if (!it.isRecycled) it.recycle() }
+                refProxy = null
+            }
+
+            try {
+                if (sessionHandle == 0L || stackedFrames == 0) {
+                    finishCapture(null, "Star Shot captured 0 frames")
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Finalizing Star Shot ($stackedFrames frames)...",
+                        processingSubtitle = "Night Shadow Lift + Chroma Noise Reduction",
+                        processingProgress = 0.88f
+                    )
+                }
+
+                val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                val finalized = NativeImageEngine.nativeFinalizeNightSession(
+                    sessionHandle = sessionHandle,
+                    outputBitmap = outBmp,
+                    shadowLift = 0.66f,
+                    chromaDenoiseStrength = 0.92f
+                )
+                NativeImageEngine.nativeDestroyNightSession(sessionHandle)
+                sessionHandle = 0L
+
+                val graded = if (finalized) applyColorProfile(outBmp, initialState.colorProfile) else outBmp
+                val actualElapsed = ((System.currentTimeMillis() - startMs) / 1000L).toInt().coerceAtLeast(1)
+                val uri = mediaExport.saveBitmap(
+                    bitmap = graded,
+                    format = initialState.outputFormat,
+                    prefix = "LUMINA_STAR_${stackedFrames}F_${actualElapsed}S",
+                    exifDescription = "Night Star Shot (${actualElapsed}s timer, $stackedFrames stacked frames, align=$alignStars)",
+                    embedUltraHdrGainmap = initialState.ultraHdrEnabled && initialState.capabilities.supportsUltraHdrGainmap,
+                    maxHdrBoostRatio = 3.5f,
+                    gpsLocation = resolveCurrentGpsLocationIfEnabled()
+                )
+                if (graded !== outBmp) graded.recycle()
+                outBmp.recycle()
+
+                _uiState.update { st ->
+                    st.copy(
+                        starShot = st.starShot.copy(
+                            isCapturing = false,
+                            elapsedSec = 0,
+                            remainingSec = 0,
+                            framesStacked = 0
+                        )
+                    )
+                }
+                finishCapture(uri, "Saved Star Shot ($stackedFrames frames · ${formatStarTimerSec(actualElapsed)})!")
+            } catch (e: Exception) {
+                _uiState.update { st ->
+                    st.copy(
+                        starShot = st.starShot.copy(
+                            isCapturing = false,
+                            elapsedSec = 0,
+                            remainingSec = 0,
+                            framesStacked = 0
+                        )
+                    )
+                }
+                finishCapture(null, "Star Shot Error: ${e.message}")
+            } finally {
+                if (sessionHandle != 0L) NativeImageEngine.nativeDestroyNightSession(sessionHandle)
+                _uiState.update { st ->
+                    st.copy(
+                        starShot = st.starShot.copy(
+                            isCapturing = false,
+                            elapsedSec = 0,
+                            remainingSec = 0,
+                            framesStacked = 0
+                        )
+                    )
+                }
+                burstTempDir.deleteRecursively()
+            }
+        }
     }
 
     private fun finishCapture(uri: Uri?, message: String) {

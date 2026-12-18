@@ -769,6 +769,7 @@ data class CameraUiState(
     val processingProgress: Float = 0f,
     val statusToast: String? = null,
     val lastSavedUri: Uri? = null,
+    val starShot: StarShotState = StarShotState(),
     val capabilities: HardwareCapabilities = HardwareCapabilities()
 ) {
     val logVideoEnabled: Boolean
@@ -800,3 +801,24 @@ data class CameraUiState(
         )
     }
 }
+
+
+// Night Star Shot with user-set timer up to 5 minutes (300s)
+enum class StarShotDuration(val seconds: Int, val label: String) {
+    SEC_30(30, "30s"),
+    MIN_1(60, "1m"),
+    MIN_2(120, "2m"),
+    MIN_3(180, "3m"),
+    MIN_5(300, "5m")
+}
+
+@Immutable
+data class StarShotState(
+    val enabled: Boolean = false,
+    val targetDurationSec: Int = 60,
+    val isCapturing: Boolean = false,
+    val elapsedSec: Int = 0,
+    val remainingSec: Int = 0,
+    val framesStacked: Int = 0,
+    val starAlignEnabled: Boolean = true
+)

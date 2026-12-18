@@ -14,7 +14,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 1
-        versionName = "1.0.3-beta"
+        versionName = "1.0.4-beta.${(System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 0}"
 
         externalNativeBuild {
             cmake {

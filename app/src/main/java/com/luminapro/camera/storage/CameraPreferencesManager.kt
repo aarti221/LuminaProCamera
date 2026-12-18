@@ -100,6 +100,9 @@ class CameraPreferencesManager(context: Context) {
             putString("updateFeedUrl", state.updateFeedUrl)
             putInt("remindAfterMinutes", state.remindAfterMinutes)
             putLong("remindSnoozeUntilMs", state.remindSnoozeUntilMs)
+            putBoolean("starShotEnabled", state.starShot.enabled)
+            putInt("starShotDurationSec", state.starShot.targetDurationSec.coerceIn(10, 300))
+            putBoolean("starShotAlign", state.starShot.starAlignEnabled)
             putBoolean("rhThermalAuto", state.releaseHardening.thermalAutoThrottleEnabled)
             putBoolean("rhResetLocks", state.releaseHardening.resetTransientLocksOnLaunch)
             putBoolean("rhKeepAwake", state.releaseHardening.keepScreenAwakeDuringCapture)
@@ -195,6 +198,15 @@ class CameraPreferencesManager(context: Context) {
             updateFeedUrl = prefs.getString("updateFeedUrl", "") ?: "",
             remindAfterMinutes = prefs.getInt("remindAfterMinutes", 15).coerceIn(1, 1440),
             remindSnoozeUntilMs = prefs.getLong("remindSnoozeUntilMs", 0L),
+            starShot = StarShotState(
+                enabled = prefs.getBoolean("starShotEnabled", false),
+                targetDurationSec = prefs.getInt("starShotDurationSec", 60).coerceIn(10, 300),
+                isCapturing = false,
+                elapsedSec = 0,
+                remainingSec = 0,
+                framesStacked = 0,
+                starAlignEnabled = prefs.getBoolean("starShotAlign", true)
+            ),
             releaseHardening = ReleaseHardeningConfig(
                 thermalAutoThrottleEnabled = prefs.getBoolean("rhThermalAuto", true),
                 resetTransientLocksOnLaunch = prefs.getBoolean("rhResetLocks", true),
