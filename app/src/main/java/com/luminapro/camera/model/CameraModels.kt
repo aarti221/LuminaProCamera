@@ -272,6 +272,41 @@ data class ReleaseHardeningConfig(
     val keepScreenAwakeDuringCapture: Boolean = true
 )
 
+// v1.0.3 Beta: White-text glass themes + continuous Liquid <-> Frosty blend + Haptics + MORE focus bar
+enum class BetaGlassTheme(val label: String, val shortTag: String) {
+    BLACK_GLASS("Black Glass", "BLACK"),
+    GRAPHITE_GLASS("Graphite Glass", "GRAPHITE"),
+    MIDNIGHT_GLASS("Midnight Glass", "MIDNIGHT")
+}
+
+enum class BetaHapticLevel(val label: String) {
+    OFF("OFF"),
+    SUBTLE("SUBTLE"),
+    TACTILE("TACTILE")
+}
+
+enum class BetaMoreFeature(val tileLabel: String, val barTitle: String) {
+    NONE("", ""),
+    SUPER_RES("SUPER RES", "SUPER RES TUNING"),
+    PORTRAIT("PORTRAIT", "PORTRAIT DEPTH & BOKEH"),
+    NIGHT("NIGHT STACK", "NIGHT STACK & BOOST"),
+    MOTION("MOTION PHOTO", "MOTION PHOTO CLIP"),
+    PANORAMA("PANORAMA", "PANORAMA SWEEP"),
+    LONG_EXP("LONG EXP / ND", "LONG EXPOSURE / ND"),
+    RAW_HDR("RAW & ULTRA HDR", "RAW & ULTRA HDR"),
+    ASSISTS("VIEWFINDER ASSISTS", "VIEWFINDER ASSISTS")
+}
+
+@Immutable
+data class BetaUiStyleConfig(
+    val theme: BetaGlassTheme = BetaGlassTheme.BLACK_GLASS,
+    val liquidFrostyBlend: Float = 0.5f, // 0f = Pure Liquid Glass, 1f = Pure Frosty Glass
+    val hapticLevel: BetaHapticLevel = BetaHapticLevel.TACTILE,
+    val activeMoreFeature: BetaMoreFeature = BetaMoreFeature.NONE,
+    val superResDetailBoost: Float = 0.65f,
+    val longExpNdStrength: Float = 0.75f
+)
+
 @Immutable
 data class VectorscopeData(
     val bins: Int = 32,
@@ -719,6 +754,8 @@ data class CameraUiState(
     val motionPhotoConfig: MotionPhotoConfig = MotionPhotoConfig(),
     // Part 19: Release & Settings Hardening
     val releaseHardening: ReleaseHardeningConfig = ReleaseHardeningConfig(),
+    // v1.0.3 Beta: White-text Glass Themes, Liquid <-> Frosty Slider, Haptics & MORE Square Bar
+    val betaUi: BetaUiStyleConfig = BetaUiStyleConfig(),
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),

@@ -218,11 +218,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -848,6 +844,78 @@ fun CameraScreen(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // v1.0.3 Beta: Compact Square Feature Tiles (Tap -> Auto-Return & Tune on Main Screen!)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "MORE CAMERA MODULES (TAP TO TUNE ON MAIN SCREEN)",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (state.betaUi.activeMoreFeature != BetaMoreFeature.NONE) {
+                            Text(
+                                text = "CLEAR",
+                                color = Color.White,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.clickable { viewModel.clearBetaMoreFeature() }
+                            )
+                        }
+                    }
+                    val squareModules = listOf(
+                        BetaMoreFeature.SUPER_RES,
+                        BetaMoreFeature.PORTRAIT,
+                        BetaMoreFeature.NIGHT,
+                        BetaMoreFeature.MOTION,
+                        BetaMoreFeature.PANORAMA,
+                        BetaMoreFeature.LONG_EXP,
+                        BetaMoreFeature.RAW_HDR,
+                        BetaMoreFeature.ASSISTS
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        squareModules.chunked(4).forEach { rowTiles ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rowTiles.forEach { mod ->
+                                    val isSel = state.betaUi.activeMoreFeature == mod
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .aspectRatio(1.15f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isSel) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f))
+                                            .border(1.dp, if (isSel) Color.White else Color.White.copy(alpha = 0.22f), RoundedCornerShape(10.dp))
+                                            .clickable {
+                                                if (state.betaUi.hapticLevel != BetaHapticLevel.OFF) {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
+                                                viewModel.selectBetaMoreFeature(mod)
+                                            }
+                                            .padding(4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = mod.tileLabel,
+                                            color = Color.White,
+                                            fontSize = 8.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 2
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Row 1: Real-Time GPU Color LUT Profiles
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1434,6 +1502,136 @@ fun CameraScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // v1.0.3 Beta: Dedicated Main-Screen Adjustment Strip for Selected MORE Square
+            val selMore = state.betaUi.activeMoreFeature
+            if (selMore != BetaMoreFeature.NONE && !state.showTopToolsDrawer) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = selMore.barTitle,
+                            color = Color.White,
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Dismiss Module Bar",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp).clickable { viewModel.clearBetaMoreFeature() }
+                        )
+                    }
+                    when (selMore) {
+                        BetaMoreFeature.SUPER_RES -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                listOf(8, 12, 20).forEach { cnt ->
+                                    PillToggle("${cnt}F", state.superResFrameCount == cnt, Color.White) { viewModel.setSuperResFrames(cnt) }
+                                }
+                                PillToggle(if (state.hdrBracketingEnabled) "HDR ON" else "HDR OFF", state.hdrBracketingEnabled, Color.White) { viewModel.toggleHdrBracketing() }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("DETAIL", color = Color.White, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                                Slider(
+                                    value = state.betaUi.superResDetailBoost,
+                                    onValueChange = { viewModel.setBetaSuperResDetailBoost(it) },
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White)
+                                )
+                            }
+                        }
+                        BetaMoreFeature.PORTRAIT -> {
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                BokehStyle.entries.forEach { bs ->
+                                    PillToggle(bs.label, state.portraitBokehStyle == bs, Color.White) {
+                                        viewModel.setPortraitFStop(state.portraitFStop)
+                                        if (state.portraitBokehStyle != bs) viewModel.cyclePortraitBokehStyle()
+                                    }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("f/${String.format("%.1f", state.portraitFStop)}", color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                Slider(
+                                    value = state.portraitFStop,
+                                    onValueChange = { viewModel.setPortraitFStop(it) },
+                                    valueRange = 1.4f..16.0f,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White)
+                                )
+                            }
+                        }
+                        BetaMoreFeature.NIGHT -> {
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                NightProfile.entries.forEach { np ->
+                                    PillToggle(np.label, state.nightProfile == np, Color.White) { viewModel.setNightProfile(np) }
+                                }
+                                PillToggle(if (state.lowLightBoostEnabled) "BOOST ON" else "BOOST OFF", state.lowLightBoostEnabled, Color.White) { viewModel.toggleLowLightBoost() }
+                            }
+                        }
+                        BetaMoreFeature.MOTION -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                PillToggle(if (state.motionPhotoConfig.enabled) "MOTION ON" else "MOTION OFF", state.motionPhotoConfig.enabled, Color.White) { viewModel.toggleMotionPhoto() }
+                                PillToggle("CLIP ${state.motionPhotoConfig.clipDurationSec}S", state.motionPhotoConfig.enabled, Color.White) { viewModel.cycleMotionPhotoDuration() }
+                            }
+                        }
+                        BetaMoreFeature.PANORAMA -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                PillToggle(if (state.panoramaState.isActive) "FINISH PANO" else "START PANO", state.panoramaState.isActive, Color.White) { viewModel.togglePanoramaCapture() }
+                                Text(state.panoramaState.statusText, color = Color.White, fontSize = 10.sp)
+                            }
+                        }
+                        BetaMoreFeature.LONG_EXP -> {
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                LongExposureStyle.entries.forEach { le ->
+                                    PillToggle(le.label, state.longExposureStyle == le, Color.White) { viewModel.setLongExposureStyle(le) }
+                                }
+                                LongExposureFrames.entries.forEach { fr ->
+                                    PillToggle(fr.label, state.longExposureFrames == fr, Color.White) { viewModel.setLongExposureFrames(fr) }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("ND BLEND", color = Color.White, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                                Slider(
+                                    value = state.betaUi.longExpNdStrength,
+                                    onValueChange = { viewModel.setBetaLongExpNdStrength(it) },
+                                    valueRange = 0f..1f,
+                                    modifier = Modifier.weight(1f).height(24.dp),
+                                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Color.White)
+                                )
+                            }
+                        }
+                        BetaMoreFeature.RAW_HDR -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PillToggle(state.outputFormat.label, true, Color.White) { viewModel.cycleOutputFormat() }
+                                PillToggle(if (state.ultraHdrEnabled) "ULTRA HDR ON" else "SDR", state.ultraHdrEnabled, Color.White) { viewModel.toggleUltraHdr() }
+                            }
+                        }
+                        BetaMoreFeature.ASSISTS -> {
+                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                PillToggle("GRID", state.showGrid, Color.White) { viewModel.toggleGrid() }
+                                PillToggle("PEAKING", state.focusPeakingEnabled, Color.White) { viewModel.toggleFocusPeaking() }
+                                PillToggle("ZEBRAS", state.zebrasEnabled, Color.White) { viewModel.toggleZebras() }
+                                PillToggle("9-PT AF", state.dslrAf.enabled, Color.White) { viewModel.toggleDslrMultiPointAf() }
+                            }
+                        }
+                        BetaMoreFeature.NONE -> {}
+                    }
+                }
+            }
+
             // Mode-Specific Floating Option Strip
             when (state.mode) {
                 CaptureMode.NIGHT -> {

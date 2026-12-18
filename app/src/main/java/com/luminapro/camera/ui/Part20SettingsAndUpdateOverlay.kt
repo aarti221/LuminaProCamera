@@ -383,6 +383,82 @@ fun Part20SettingsSheet(
                             }
                         }
                     }
+
+                    // 4. v1.0.3 Beta: Glass Themes (White Text), Liquid <-> Frosty Slider & Haptics
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(GlassSurface)
+                            .border(1.dp, SubtleBorder, RoundedCornerShape(16.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "UI Glass Theme & Haptics (White Text)",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            BetaGlassTheme.entries.forEach { th ->
+                                ChoiceChip(
+                                    label = th.label,
+                                    active = state.betaUi.theme == th,
+                                    accent = Color.White
+                                ) { viewModel.setBetaGlassTheme(th) }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "LIQUID",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${((1f - state.betaUi.liquidFrostyBlend) * 100f).roundToInt()}% LIQ · ${(state.betaUi.liquidFrostyBlend * 100f).roundToInt()}% FROST",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "FROSTY",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Slider(
+                            value = state.betaUi.liquidFrostyBlend,
+                            onValueChange = { viewModel.setBetaLiquidFrostyBlend(it) },
+                            valueRange = 0f..1f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = Color.White,
+                                activeTrackColor = Color.White,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
+                            )
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            BetaHapticLevel.entries.forEach { hl ->
+                                ChoiceChip(
+                                    label = "Haptic: ${hl.label}",
+                                    active = state.betaUi.hapticLevel == hl,
+                                    accent = Color.White
+                                ) { viewModel.setBetaHapticLevel(hl) }
+                            }
+                        }
+                    }
                 }
             }
         }

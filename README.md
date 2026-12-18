@@ -1,7 +1,9 @@
-# Lumina Pro Camera v1.0.2-beta (Part 19 — Release & Settings Hardening)
+# Lumina Pro Camera 1.0.3-beta (v24)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 19 (`v1.0.2-beta`)
-- **Release & Settings Hardening (`ReleaseHardeningConfig`, `CameraPreferencesManager.kt`, `CameraViewModel.kt`, `Part20SettingsAndUpdateOverlay.kt`):**
-  - Persists **Thermal Guard** and **Clear Locks on Start** hardening options, and provides a one-tap **Reset Defaults** action in Settings.
+## What's New in `1.0.3-beta` (`v24`)
+- **Compact Square Feature Tiles in MORE (`BetaMoreFeature`, `CameraScreen.kt`, `CameraViewModel.kt`):**
+  - Tap a square module tile in the drawer to auto-return to the camera screen and open a dedicated main-screen adjustment strip (`SUPER RES`, `PORTRAIT`, `NIGHT STACK`, `MOTION PHOTO`, `PANORAMA`, `LONG EXP / ND`, `RAW & ULTRA HDR`, `VIEWFINDER ASSISTS`).
+- **White-Text Glass Themes & Liquid ↔ Frosty Slider (`BetaGlassTheme`, `BetaUiStyleConfig`, `Part20SettingsAndUpdateOverlay.kt`, `CameraPreferencesManager.kt`):**
+  - Choose between **Black Glass**, **Graphite Glass**, and **Midnight Glass** with white typography, a continuous **Liquid ↔ Frosty** blend slider, and configurable haptic feedback levels.

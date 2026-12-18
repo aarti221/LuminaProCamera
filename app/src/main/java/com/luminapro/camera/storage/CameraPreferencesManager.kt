@@ -103,6 +103,11 @@ class CameraPreferencesManager(context: Context) {
             putBoolean("rhThermalAuto", state.releaseHardening.thermalAutoThrottleEnabled)
             putBoolean("rhResetLocks", state.releaseHardening.resetTransientLocksOnLaunch)
             putBoolean("rhKeepAwake", state.releaseHardening.keepScreenAwakeDuringCapture)
+            putString("betaGlassTheme", state.betaUi.theme.name)
+            putFloat("betaLiquidFrosty", state.betaUi.liquidFrostyBlend)
+            putString("betaHapticLevel", state.betaUi.hapticLevel.name)
+            putFloat("betaSrDetail", state.betaUi.superResDetailBoost)
+            putFloat("betaLeNd", state.betaUi.longExpNdStrength)
             apply()
         }
     }
@@ -134,6 +139,7 @@ class CameraPreferencesManager(context: Context) {
             hudStyle = hudStyle,
             refreshRateMode = refreshRateMode,
             showGrid = prefs.getBoolean("showGrid", base.showGrid),
+            showHistogram = prefs.getBoolean("showHistogram", base.showHistogram),
             volumeButtonShutterEnabled = prefs.getBoolean("volumeButtonShutter", base.volumeButtonShutterEnabled),
             useMaxSensorArea = prefs.getBoolean("useMaxSensorArea", base.useMaxSensorArea),
             hdrBracketingEnabled = prefs.getBoolean("hdrBracketing", base.hdrBracketingEnabled),
@@ -194,6 +200,14 @@ class CameraPreferencesManager(context: Context) {
                 thermalAutoThrottleEnabled = prefs.getBoolean("rhThermalAuto", true),
                 resetTransientLocksOnLaunch = prefs.getBoolean("rhResetLocks", true),
                 keepScreenAwakeDuringCapture = prefs.getBoolean("rhKeepAwake", true)
+            ),
+            betaUi = BetaUiStyleConfig(
+                theme = enumOrDefault(prefs.getString("betaGlassTheme", null), BetaGlassTheme.BLACK_GLASS),
+                liquidFrostyBlend = prefs.getFloat("betaLiquidFrosty", 0.5f).coerceIn(0f, 1f),
+                hapticLevel = enumOrDefault(prefs.getString("betaHapticLevel", null), BetaHapticLevel.TACTILE),
+                activeMoreFeature = BetaMoreFeature.NONE,
+                superResDetailBoost = prefs.getFloat("betaSrDetail", 0.65f).coerceIn(0f, 1f),
+                longExpNdStrength = prefs.getFloat("betaLeNd", 0.75f).coerceIn(0f, 1f)
             ),
             customLutStrength = prefs.getFloat("customLutStrength", 1.0f).coerceIn(0f, 1f)
         )

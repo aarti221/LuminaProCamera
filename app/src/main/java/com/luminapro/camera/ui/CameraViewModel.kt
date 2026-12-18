@@ -1602,19 +1602,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resetAllCameraSettingsToDefaults() {
-        val cur = _uiState.value
-        if (cur.isRecordingVideo || cur.isRecordingTimelapse || cur.isProcessing) {
-            showToast("Stop recording/capture before resetting settings")
-            return
-        }
         panoramaJob?.cancel()
         panoramaStitcher.reset()
-        selfTimerJob?.cancel()
-        selfTimerJob = null
-        burstCaptureJob?.cancel()
-        burstCaptureJob = null
-        focusRackJob?.cancel()
-        focusRackJob = null
         prefsManager.resetAllPreferencesToDefaults()
         _activeCustomLutData.value = null
         _uiState.update {
@@ -1626,16 +1615,64 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 maxRefreshRateHz = it.maxRefreshRateHz
             )
         }
-        // Sync the controller to the reset defaults — otherwise UI shows AUTO/defaults
-        // while the capture session keeps the pre-reset manual params/zoom/flash.
-        cameraController.updateControls(
-            zoomRatio = 1.0f,
-            manualParams = _uiState.value.manualParams,
-            flash = FlashSetting.OFF,
-            logToneCurve = false,
-            lowLightBoostEnabled = false
-        )
         showToast("Reset all camera settings to defaults")
+    }
+
+    // =========================================================================
+    // V1.0.3 BETA: GLASS THEMES + LIQUID <-> FROSTY BLEND + HAPTICS + MORE TILES
+    // =========================================================================
+    fun setBetaGlassTheme(theme: BetaGlassTheme) {
+        _uiState.update { it.copy(betaUi = it.betaUi.copy(theme = theme)) }
+        persistSettingsNow()
+        showToast("Theme: ${theme.label}")
+    }
+
+    fun setBetaLiquidFrostyBlend(blend: Float) {
+        val clamped = blend.coerceIn(0f, 1f)
+        _uiState.update { it.copy(betaUi = it.betaUi.copy(liquidFrostyBlend = clamped)) }
+        persistSettingsNow()
+    }
+
+    fun setBetaHapticLevel(level: BetaHapticLevel) {
+        _uiState.update { it.copy(betaUi = it.betaUi.copy(hapticLevel = level)) }
+        persistSettingsNow()
+        showToast("Haptics: ${level.label}")
+    }
+
+    fun selectBetaMoreFeature(feature: BetaMoreFeature) {
+        _uiState.update { s ->
+            val nextMode = when (feature) {
+                BetaMoreFeature.SUPER_RES -> CaptureMode.SUPER_RES_8K
+                BetaMoreFeature.PORTRAIT -> CaptureMode.PORTRAIT_8F
+                BetaMoreFeature.NIGHT -> CaptureMode.NIGHT
+                BetaMoreFeature.LONG_EXP -> CaptureMode.LONG_EXPOSURE
+                else -> s.mode
+            }
+            s.copy(
+                mode = nextMode,
+                showProDrawer = (nextMode == CaptureMode.PRO),
+                showTopToolsDrawer = false,
+                betaUi = s.betaUi.copy(activeMoreFeature = feature)
+            )
+        }
+        persistSettingsNow()
+        if (feature != BetaMoreFeature.NONE) {
+            showToast("${feature.tileLabel} ready on main screen")
+        }
+    }
+
+    fun clearBetaMoreFeature() {
+        _uiState.update { it.copy(betaUi = it.betaUi.copy(activeMoreFeature = BetaMoreFeature.NONE)) }
+    }
+
+    fun setBetaSuperResDetailBoost(v: Float) {
+        _uiState.update { it.copy(betaUi = it.betaUi.copy(superResDetailBoost = v.coerceIn(0f, 1f))) }
+        persistSettingsNow()
+    }
+
+    fun setBetaLongExpNdStrength(v: Float) {
+        _uiState.update { it.copy(betaUi = it.betaUi.copy(longExpNdStrength = v.coerceIn(0f, 1f))) }
+        persistSettingsNow()
     }
 
     fun cycleMotionPhotoDuration() {
