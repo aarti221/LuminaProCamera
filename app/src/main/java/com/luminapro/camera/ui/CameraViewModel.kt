@@ -76,6 +76,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val selectedGalleryItem: StateFlow<GalleryMediaItem?> = _selectedGalleryItem.asStateFlow()
 
     private var lastAutoCaptureTimeMs: Long = 0L
+    @Volatile
+    private var isRefreshingGallery: Boolean = false
     private var recordingTimerJob: Job? = null
     private var recordingVuJob: Job? = null
     private var timelapseTimerJob: Job? = null
@@ -108,6 +110,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         refreshMicrophones()
         audioMeterManager.updateAudioConfig(_uiState.value.audioConfig)
         viewModelScope.launch(Dispatchers.IO) {
+            cleanupStaleTempCacheDirs()
             delay(350L)
             refreshGallery()
         }
@@ -3511,9 +3514,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshGallery() {
+        if (isRefreshingGallery) return
+        isRefreshingGallery = true
         viewModelScope.launch(Dispatchers.IO) {
-            val items = mediaExport.loadGalleryMedia()
-            _galleryItems.value = items
+            try {
+                val items = mediaExport.loadGalleryMedia()
+                _galleryItems.value = items
+            } finally {
+                isRefreshingGallery = false
+            }
+        }
+    }
+
+    private fun cleanupStaleTempCacheDirs(maxAgeMs: Long = 600_000L) {
+        try {
+            val cache = getApplication<Application>().cacheDir
+            val now = System.currentTimeMillis()
+            val prefixes = listOf("star_shot_", "hdr_mfsr_", "night_stack_")
+            cache.listFiles()?.filter { f ->
+                f.isDirectory && prefixes.any { f.name.startsWith(it) } && (now - f.lastModified()) > maxAgeMs
+            }?.forEach { stale ->
+                try { stale.deleteRecursively() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
         }
     }
 

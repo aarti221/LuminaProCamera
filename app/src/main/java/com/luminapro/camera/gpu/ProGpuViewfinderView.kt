@@ -420,6 +420,7 @@ void main() { gl_FragColor = vec4(texture2D(uCameraTex, vTexCoord).rgb, 1.0); }
     private var fboId = 0
     private var fboTexId = 0
     private val readbackBytes: ByteBuffer = ByteBuffer.allocateDirect(FBO_W * FBO_H * 4).order(ByteOrder.nativeOrder())
+    private var analysisReuseBitmap: Bitmap? = null
     private var lastReadbackMs = 0L
     private var startTimeMs = System.currentTimeMillis()
 
@@ -742,9 +743,11 @@ void main() { gl_FragColor = vec4(texture2D(uCameraTex, vTexCoord).rgb, 1.0); }
 
         if (analysisEnabled && onAnalysisFrameReady != null) {
             readbackBytes.rewind()
-            val bmp = Bitmap.createBitmap(FBO_W, FBO_H, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(readbackBytes)
-            onAnalysisFrameReady?.invoke(bmp)
+            val target = analysisReuseBitmap?.takeIf { !it.isRecycled && it.width == FBO_W && it.height == FBO_H }
+                ?: Bitmap.createBitmap(FBO_W, FBO_H, Bitmap.Config.ARGB_8888).also { analysisReuseBitmap = it }
+            target.copyPixelsFromBuffer(readbackBytes)
+            val copyForAnalyzer = target.copy(Bitmap.Config.ARGB_8888, false)
+            onAnalysisFrameReady?.invoke(copyForAnalyzer)
         }
     }
 
