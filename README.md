@@ -1,8 +1,8 @@
-# Lumina Pro Camera v22 (Part 18 — Motion Photos, Ultra HDR HEIC & RAW DNG Develop Studio)
+# Lumina Pro Camera v20 (Part 18 — Motion Photos, Ultra HDR HEIC & RAW DNG Develop Studio)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 18 (`v22`)
+## What's New in Part 18 (`v20`)
 - **Motion Photo Capture (`MotionPhotoConfig`, `MediaExportManager.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
   - Toggle **`MOTION`** in Camera Tools to capture a companion short motion clip alongside your photo.
 - **Ultra HDR HEIC Support (`MediaExportManager.kt`):**
