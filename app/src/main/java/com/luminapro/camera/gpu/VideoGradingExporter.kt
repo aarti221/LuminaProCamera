@@ -33,7 +33,8 @@ data class VideoExportRequest(
     val trimEndMs: Long,
     val totalDurationMs: Long,
     val codec: VideoExportCodec = VideoExportCodec.HEVC,
-    val muteAudio: Boolean = false
+    val muteAudio: Boolean = false,
+    val customLut: CubeLutData? = null
 )
 
 /**
@@ -113,7 +114,7 @@ class VideoGradingExporter(private val context: Context) {
                 mediaItemBuilder.setClippingConfiguration(clipBuilder.build())
             }
 
-            val gradeEffect = LuminaVideoGradeEffect(request.params, request.applyLogToRec709)
+            val gradeEffect = LuminaVideoGradeEffect(request.params, request.applyLogToRec709, request.customLut)
             val videoEffects: List<Effect> = listOf(gradeEffect)
 
             val editedMediaItem = EditedMediaItem.Builder(mediaItemBuilder.build())

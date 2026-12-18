@@ -2,6 +2,8 @@ package com.luminapro.camera.gpu
 
 import android.content.Context
 import android.opengl.GLES20
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
@@ -21,15 +23,17 @@ import kotlin.math.abs
 @UnstableApi
 class LuminaVideoGradeEffect(
     private val params: ColorGradeParams,
-    private val applyLogToRec709: Boolean
+    private val applyLogToRec709: Boolean,
+    private val customLut: CubeLutData? = null
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        return LuminaVideoGradeShaderProgram(useHdr, params, applyLogToRec709)
+        return LuminaVideoGradeShaderProgram(useHdr, params, applyLogToRec709, customLut)
     }
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean {
-        return !applyLogToRec709 &&
+        return customLut == null &&
+            !applyLogToRec709 &&
             params.profile == ColorProfile.APPLE_NATURAL &&
             abs(params.exposure) < 0.005f &&
             abs(params.contrast) < 0.005f &&
@@ -47,7 +51,8 @@ class LuminaVideoGradeEffect(
 private class LuminaVideoGradeShaderProgram(
     useHdr: Boolean,
     params: ColorGradeParams,
-    applyLogToRec709: Boolean
+    applyLogToRec709: Boolean,
+    customLut: CubeLutData?
 ) : BaseGlShaderProgram(
     /* useHighPrecisionColorComponents= */ useHdr,
     /* texturePoolCapacity= */ 1
@@ -81,7 +86,29 @@ uniform float uTint;
 uniform float uSaturation;
 uniform float uVibrance;
 uniform float uVignette;
+uniform sampler2D uCubeStripTex;
+uniform float uHasCubeStrip;
+uniform float uCubeStripSize;
+uniform float uCubeStrength;
 varying vec2 vTexSamplingCoord;
+
+vec3 sample2dCubeStrip(vec3 rgb, float n) {
+    vec3 clamped = clamp(rgb, 0.0, 1.0);
+    float bScaled = clamped.b * (n - 1.0);
+    float b0 = floor(bScaled);
+    float b1 = min(b0 + 1.0, n - 1.0);
+    float fb = bScaled - b0;
+
+    float invW = 1.0 / (n * n);
+    float invH = 1.0 / n;
+    float u0 = (b0 * n + clamped.r * (n - 1.0) + 0.5) * invW;
+    float u1 = (b1 * n + clamped.r * (n - 1.0) + 0.5) * invW;
+    float v  = (clamped.g * (n - 1.0) + 0.5) * invH;
+
+    vec3 s0 = texture2D(uCubeStripTex, vec2(u0, v)).rgb;
+    vec3 s1 = texture2D(uCubeStripTex, vec2(u1, v)).rgb;
+    return mix(s0, s1, fb);
+}
 
 float calcLuma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
@@ -149,6 +176,14 @@ void main() {
         c = vec3(bw);
     }
 
+    // 6B. Part 12: Baked Custom .cube 3D LUT via Trilinear 2D Atlas Strip!
+    if (uHasCubeStrip > 0.5 && uCubeStripSize > 1.5) {
+        vec3 baseL = clamp(c, 0.0, 1.0);
+        vec3 hdrExtra = max(c - 1.0, vec3(0.0));
+        vec3 mapped = sample2dCubeStrip(baseL, uCubeStripSize);
+        c = mix(baseL, mapped, clamp(uCubeStrength, 0.0, 1.0)) + hdrExtra;
+    }
+
     // 7. Saturation & Vibrance
     float l2 = calcLuma(c);
     float maxC = max(c.r, max(c.g, c.b));
@@ -170,6 +205,8 @@ void main() {
     }
 
     private val glProgram: GlProgram
+    private var cubeStripTexId: Int = 0
+    private var cubeStripSize: Int = 0
 
     init {
         try {
@@ -195,6 +232,31 @@ void main() {
             glProgram.setFloatUniform("uSaturation", params.saturation)
             glProgram.setFloatUniform("uVibrance", params.vibrance)
             glProgram.setFloatUniform("uVignette", params.vignette)
+            if (customLut != null) {
+                val (n, rgba) = customLut.build2dAtlasStripRgba()
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                cubeStripTexId = ids[0]
+                cubeStripSize = n
+                val buf = ByteBuffer.allocateDirect(rgba.size).order(ByteOrder.nativeOrder()).apply {
+                    put(rgba)
+                    position(0)
+                }
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cubeStripTexId)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, n * n, n, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+                glProgram.setFloatUniform("uHasCubeStrip", 1f)
+                glProgram.setFloatUniform("uCubeStripSize", n.toFloat())
+                glProgram.setFloatUniform("uCubeStrength", params.customLutStrength)
+            } else {
+                glProgram.setFloatUniform("uHasCubeStrip", 0f)
+                glProgram.setFloatUniform("uCubeStripSize", 0f)
+                glProgram.setFloatUniform("uCubeStrength", 0f)
+            }
         } catch (e: GlUtil.GlException) {
             throw VideoFrameProcessingException(e)
         }
@@ -208,6 +270,9 @@ void main() {
         try {
             glProgram.use()
             glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            if (cubeStripTexId != 0) {
+                glProgram.setSamplerTexIdUniform("uCubeStripTex", cubeStripTexId, 1)
+            }
             glProgram.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         } catch (e: GlUtil.GlException) {
@@ -217,6 +282,10 @@ void main() {
 
     override fun release() {
         super.release()
+        if (cubeStripTexId != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(cubeStripTexId), 0)
+            cubeStripTexId = 0
+        }
         try {
             glProgram.delete()
         } catch (e: GlUtil.GlException) {

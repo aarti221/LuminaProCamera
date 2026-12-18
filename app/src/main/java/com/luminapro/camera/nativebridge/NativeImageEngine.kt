@@ -139,4 +139,13 @@ object NativeImageEngine {
         vignette: Float,
         lutPreset: Int
     ): Boolean
+
+    // Part 12: Multi-Threaded C++17 Trilinear .cube 3D LUT Engine (Photos & Studio Exports!)
+    external fun nativeApplyCube3dLut(
+        srcBitmap: Bitmap,
+        dstBitmap: Bitmap,
+        lutData: FloatArray,
+        lutSize: Int,
+        strength: Float
+    ): Boolean
 }

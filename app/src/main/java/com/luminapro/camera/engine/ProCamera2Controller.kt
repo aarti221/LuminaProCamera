@@ -23,6 +23,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.TonemapCurve
+import android.media.AudioDeviceInfo
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodecInfo
@@ -2079,12 +2080,21 @@ class ProCamera2Controller(private val context: Context) {
     // graceful fallback to 8-bit HEVC if an OEM HAL rejects HLG10 streams.
     // =========================================================================
     @Suppress("DEPRECATION")
+    fun getRecordingMaxAmplitude(): Int {
+        return try {
+            mediaRecorder?.maxAmplitude ?: 0
+        } catch (_: Exception) {
+            0
+        }
+    }
+
     fun startVideoRecording(
         outputFile: File,
         bitrateMbps: Int,
         dynamicRange: VideoDynamicRange,
         resolution: VideoResolution,
         targetFps: Int,
+        preferredAudioDevice: AudioDeviceInfo? = null,
         onError: (String) -> Unit
     ): Boolean {
         val device = cameraDevice ?: return false
@@ -2142,6 +2152,12 @@ class ProCamera2Controller(private val context: Context) {
                 setAudioEncodingBitRate(192_000)
                 setAudioSamplingRate(48_000)
                 setOrientationHint(sensorOrientation)
+                if (preferredAudioDevice != null) {
+                    try {
+                        setPreferredDevice(preferredAudioDevice)
+                    } catch (_: Exception) {
+                    }
+                }
                 prepare()
             }
             mediaRecorder = recorder

@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -48,6 +50,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.luminapro.camera.gpu.CubeLutData
 import com.luminapro.camera.gpu.ProGpuVideoPlayerView
 import com.luminapro.camera.gpu.VideoExportCodec
 import com.luminapro.camera.gpu.VideoExportRequest
@@ -333,9 +336,31 @@ fun VideoGradingPlayerScreen(
 
     val exporter = remember(context) { VideoGradingExporter(context) }
 
+    val uiState by viewModel.uiState.collectAsState()
     var playerViewRef by remember { mutableStateOf<ProGpuVideoPlayerView?>(null) }
     var playback by remember { mutableStateOf(VideoPlaybackState()) }
     var params by remember(item.uri) { mutableStateOf(ColorGradeParams()) }
+    var selectedVideoLutData by remember(item.uri) { mutableStateOf<CubeLutData?>(null) }
+
+    val videoCubePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCubeLutFromUri(uri) { imported ->
+                params = params.copy(customLutId = imported.id, customLutStrength = 1.0f)
+            }
+        }
+    }
+
+    LaunchedEffect(params.customLutId) {
+        selectedVideoLutData = withContext(Dispatchers.IO) {
+            viewModel.cubeLutManager.loadLutById(params.customLutId)
+        }
+    }
+
+    LaunchedEffect(playerViewRef, selectedVideoLutData) {
+        playerViewRef?.updateCustomLut(selectedVideoLutData)
+    }
     var applyLogToRec709 by remember(item.uri) { mutableStateOf(item.displayName.contains("CINE")) }
     var showOriginal by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
@@ -381,11 +406,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -423,7 +444,8 @@ fun VideoGradingPlayerScreen(
                 trimEndMs = safeEnd,
                 totalDurationMs = totalDur,
                 codec = exportCodec,
-                muteAudio = exportMuteAudio
+                muteAudio = exportMuteAudio,
+                customLut = selectedVideoLutData
             ),
             onProgress = { frac ->
                 exportProgress = frac
@@ -864,6 +886,31 @@ fun VideoGradingPlayerScreen(
                     }
                 }
 
+                // Part 12: Custom .cube 3D LUT Selector (Live GPU + Baked into MP4 Export!)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StudioChip(label = "+ Import .cube", active = true, accent = MintOptimal) {
+                        if (!isExporting) videoCubePicker.launch(arrayOf("*/*"))
+                    }
+                    if (params.customLutId != null) {
+                        StudioChip(label = "3D LUT Off", active = false, accent = Color.White) {
+                            if (!isExporting) params = params.copy(customLutId = null)
+                        }
+                    }
+                    uiState.customLuts.forEach { lut ->
+                        val active = params.customLutId == lut.id
+                        StudioChip(label = "${lut.name} ${lut.size}³", active = active, accent = AppleGold) {
+                            if (!isExporting) params = params.copy(customLutId = if (active) null else lut.id)
+                        }
+                    }
+                }
+                if (params.customLutId != null) {
+                    GradeSlider("3D LUT Mix", params.customLutStrength, 0f..1f) { if (!isExporting) params = params.copy(customLutStrength = it) }
+                }
+
                 GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { if (!isExporting) params = params.copy(exposure = it) }
                 GradeSlider("Contrast", params.contrast, -0.5f..0.8f) { if (!isExporting) params = params.copy(contrast = it) }
                 GradeSlider("Highlights", params.highlights, -1f..1f) { if (!isExporting) params = params.copy(highlights = it) }
@@ -902,11 +949,29 @@ fun ColorGradingEditorScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
+    val uiState by viewModel.uiState.collectAsState()
     var originalBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var isUltraHdrSource by remember(item.uri) { mutableStateOf(false) }
     var portraitSidecar by remember(item.uri) { mutableStateOf<PortraitSidecarData?>(null) }
     var gradedBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var params by remember(item.uri) { mutableStateOf(ColorGradeParams()) }
+    var selectedPhotoLutData by remember(item.uri) { mutableStateOf<CubeLutData?>(null) }
+
+    val photoCubePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCubeLutFromUri(uri) { imported ->
+                params = params.copy(customLutId = imported.id, customLutStrength = 1.0f)
+            }
+        }
+    }
+
+    LaunchedEffect(params.customLutId) {
+        selectedPhotoLutData = withContext(Dispatchers.IO) {
+            viewModel.cubeLutManager.loadLutById(params.customLutId)
+        }
+    }
     var showOriginal by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
 
@@ -1032,7 +1097,8 @@ fun ColorGradingEditorScreen(
         portraitFStop,
         portraitFocusDepth,
         portraitBokehStyle,
-        params
+        params,
+        selectedPhotoLutData
     ) {
         val baseSrc = originalBitmap ?: return@LaunchedEffect
         val sidecar = portraitSidecar
@@ -1098,11 +1164,19 @@ fun ColorGradingEditorScreen(
                 vignette = params.vignette,
                 lutPreset = params.profile.lutIndex
             )
+            val lutData = selectedPhotoLutData
+            val finalPreviewDst = if (lutData != null && params.customLutStrength > 0.01f) {
+                val lutOut = Bitmap.createBitmap(dst.width, dst.height, Bitmap.Config.ARGB_8888)
+                NativeImageEngine.nativeApplyCube3dLut(dst, lutOut, lutData.rgbFloats, lutData.size, params.customLutStrength)
+                dst.recycle()
+                lutOut
+            } else dst
+
             if (!useManualMask && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && baseSrc.hasGainmap()) {
-                dst.gainmap = baseSrc.gainmap
+                finalPreviewDst.gainmap = baseSrc.gainmap
             }
             if (bokehStage !== baseSrc) bokehStage.recycle()
-            dst
+            finalPreviewDst
         }
         gradedBitmap = out
     }
@@ -1263,7 +1337,14 @@ fun ColorGradingEditorScreen(
                                         portraitSidecar != null -> "LUMINA_REFOCUS"
                                         else -> "LUMINA_GRADED"
                                     }
-                                    val savedUri = viewModel.mediaExport.saveBitmap(fullDst, OutputFormat.JPEG, prefix)
+                                    val expLut = selectedPhotoLutData
+                                    val exportFinalBmp = if (expLut != null && params.customLutStrength > 0.01f) {
+                                        val lutFull = Bitmap.createBitmap(fullDst.width, fullDst.height, Bitmap.Config.ARGB_8888)
+                                        NativeImageEngine.nativeApplyCube3dLut(fullDst, lutFull, expLut.rgbFloats, expLut.size, params.customLutStrength)
+                                        fullDst.recycle()
+                                        lutFull
+                                    } else fullDst
+                                    val savedUri = viewModel.mediaExport.saveBitmap(exportFinalBmp, OutputFormat.JPEG, prefix)
                                     if (savedUri != null && cleanBaseForSidecar != null && builtDepthForSidecar != null) {
                                         viewModel.mediaExport.savePortraitSidecar(
                                             savedPhotoUri = savedUri,
@@ -1277,7 +1358,7 @@ fun ColorGradingEditorScreen(
                                     cleanBaseForSidecar?.let { if (it !== fullBase && !it.isRecycled) it.recycle() }
                                     builtDepthForSidecar?.let { if (!it.isRecycled) it.recycle() }
                                     fullBase.recycle()
-                                    fullDst.recycle()
+                                    if (!exportFinalBmp.isRecycled) exportFinalBmp.recycle()
                                     viewModel.refreshGallery()
                                     withContext(Dispatchers.Main) {
                                         viewModel.showToast(
@@ -1921,6 +2002,31 @@ fun ColorGradingEditorScreen(
                                 Text(preset.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
+                    }
+
+                    // Part 12: Custom .cube 3D LUT Importer (C++17 Trilinear Full-Res Photo Engine!)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StudioChip(label = "+ Import .cube", active = true, accent = MintOptimal) {
+                            photoCubePicker.launch(arrayOf("*/*"))
+                        }
+                        if (params.customLutId != null) {
+                            StudioChip(label = "3D LUT Off", active = false, accent = Color.White) {
+                                params = params.copy(customLutId = null)
+                            }
+                        }
+                        uiState.customLuts.forEach { lut ->
+                            val active = params.customLutId == lut.id
+                            StudioChip(label = "${lut.name} ${lut.size}³", active = active, accent = AppleGold) {
+                                params = params.copy(customLutId = if (active) null else lut.id)
+                            }
+                        }
+                    }
+                    if (params.customLutId != null) {
+                        GradeSlider("3D LUT Mix", params.customLutStrength, 0f..1f) { params = params.copy(customLutStrength = it) }
                     }
 
                     GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { params = params.copy(exposure = it) }

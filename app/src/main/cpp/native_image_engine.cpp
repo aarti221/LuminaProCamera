@@ -2390,4 +2390,126 @@ Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeBuildManualPortra
     return JNI_TRUE;
 }
 
+
+// =============================================================================
+// PART 12: MULTI-THREADED C++17 TRILINEAR .CUBE 3D LUT ENGINE
+// Applies any standard Adobe 3D .cube LUT (17^3, 33^3, 65^3) at full resolution
+// across all CPU cores with exact trilinear interpolation and blend strength!
+// =============================================================================
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeApplyCube3dLut(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jobject srcBitmap,
+        jobject dstBitmap,
+        jfloatArray lutData,
+        jint lutSize,
+        jfloat strength) {
+
+    const int n = static_cast<int>(lutSize);
+    if (n < 2 || n > 65 || lutData == nullptr) return JNI_FALSE;
+    const jsize expectedLen = n * n * n * 3;
+    if (env->GetArrayLength(lutData) < expectedLen) return JNI_FALSE;
+
+    AndroidBitmapInfo srcInfo{}, dstInfo{};
+    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, dstBitmap, &dstInfo) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return JNI_FALSE;
+    }
+    const int w = static_cast<int>(srcInfo.width);
+    const int h = static_cast<int>(srcInfo.height);
+    if (static_cast<int>(dstInfo.width) != w || static_cast<int>(dstInfo.height) != h) {
+        return JNI_FALSE;
+    }
+
+    void* srcRaw = nullptr;
+    void* dstRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, dstBitmap, &dstRaw) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+
+    jfloat* lut = env->GetFloatArrayElements(lutData, nullptr);
+    if (!lut) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        AndroidBitmap_unlockPixels(env, dstBitmap);
+        return JNI_FALSE;
+    }
+
+    const auto* src = static_cast<const uint32_t*>(srcRaw);
+    auto* dst = static_cast<uint32_t*>(dstRaw);
+    const float blend = clampf(strength, 0.0f, 1.0f);
+    const float invBlend = 1.0f - blend;
+    const float scale = static_cast<float>(n - 1) * (1.0f / 255.0f);
+    const int maxI = n - 1;
+    const int nSq = n * n;
+
+    parallelForRows(h, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            int row = y * w;
+            for (int x = 0; x < w; ++x) {
+                int idx = row + x;
+                uint32_t px = src[idx];
+                float rIn = static_cast<float>(px & 0xFF);
+                float gIn = static_cast<float>((px >> 8) & 0xFF);
+                float bIn = static_cast<float>((px >> 16) & 0xFF);
+
+                float fr = clampf(rIn * scale, 0.0f, static_cast<float>(maxI));
+                float fg = clampf(gIn * scale, 0.0f, static_cast<float>(maxI));
+                float fb = clampf(bIn * scale, 0.0f, static_cast<float>(maxI));
+
+                int r0 = static_cast<int>(fr);
+                int g0 = static_cast<int>(fg);
+                int b0 = static_cast<int>(fb);
+                int r1 = std::min(r0 + 1, maxI);
+                int g1 = std::min(g0 + 1, maxI);
+                int b1 = std::min(b0 + 1, maxI);
+
+                float dr = fr - r0;
+                float dg = fg - g0;
+                float db = fb - b0;
+                float odr = 1.0f - dr;
+                float odg = 1.0f - dg;
+                float odb = 1.0f - db;
+
+                int i000 = (b0 * nSq + g0 * n + r0) * 3;
+                int i100 = (b0 * nSq + g0 * n + r1) * 3;
+                int i010 = (b0 * nSq + g1 * n + r0) * 3;
+                int i110 = (b0 * nSq + g1 * n + r1) * 3;
+                int i001 = (b1 * nSq + g0 * n + r0) * 3;
+                int i101 = (b1 * nSq + g0 * n + r1) * 3;
+                int i011 = (b1 * nSq + g1 * n + r0) * 3;
+                int i111 = (b1 * nSq + g1 * n + r1) * 3;
+
+                float outC[3];
+                for (int c = 0; c < 3; ++c) {
+                    float c00 = lut[i000 + c] * odr + lut[i100 + c] * dr;
+                    float c10 = lut[i010 + c] * odr + lut[i110 + c] * dr;
+                    float c01 = lut[i001 + c] * odr + lut[i101 + c] * dr;
+                    float c11 = lut[i011 + c] * odr + lut[i111 + c] * dr;
+                    float c0 = c00 * odg + c10 * dg;
+                    float c1 = c01 * odg + c11 * dg;
+                    outC[c] = (c0 * odb + c1 * db) * 255.0f;
+                }
+
+                float rOut = rIn * invBlend + outC[0] * blend;
+                float gOut = gIn * invBlend + outC[1] * blend;
+                float bOut = bIn * invBlend + outC[2] * blend;
+
+                dst[idx] = (px & 0xFF000000u) |
+                           (static_cast<uint32_t>(toByte(bOut)) << 16) |
+                           (static_cast<uint32_t>(toByte(gOut)) << 8) |
+                           static_cast<uint32_t>(toByte(rOut));
+            }
+        }
+    });
+
+    env->ReleaseFloatArrayElements(lutData, lut, JNI_ABORT);
+    AndroidBitmap_unlockPixels(env, srcBitmap);
+    AndroidBitmap_unlockPixels(env, dstBitmap);
+    LOGI("Applied C++17 Trilinear .cube 3D LUT (%d^3, strength=%.2f) to %dx%d", n, blend, w, h);
+    return JNI_TRUE;
+}
+
 } // extern "C"

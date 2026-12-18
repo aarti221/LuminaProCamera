@@ -154,6 +154,33 @@ enum class PeakingColor(val label: String, val r: Float, val g: Float, val b: Fl
     CYAN("Cyan", 0.0f, 0.92f, 1.0f)
 }
 
+@Immutable
+data class CustomLutItem(
+    val id: String,
+    val name: String,
+    val filePath: String,
+    val size: Int
+)
+
+@Immutable
+data class AudioMicOption(
+    val deviceId: Int,
+    val label: String,
+    val shortTag: String,
+    val isExternal: Boolean
+)
+
+@Immutable
+data class AudioMeterState(
+    val leftDb: Float = -60f,
+    val rightDb: Float = -60f,
+    val leftNorm: Float = 0f,
+    val rightNorm: Float = 0f,
+    val peakLeftNorm: Float = 0f,
+    val peakRightNorm: Float = 0f,
+    val isClipping: Boolean = false
+)
+
 enum class FlashSetting(val label: String) {
     OFF("OFF"),
     AUTO("AUTO"),
@@ -200,7 +227,9 @@ data class GpuPreviewConfig(
     val histogramEnabled: Boolean = true,
     val liveLutEnabled: Boolean = true,
     val nightPreviewBoost: Float = 0f,
-    val dslrAfScanEnabled: Boolean = true
+    val dslrAfScanEnabled: Boolean = true,
+    val falseColorEnabled: Boolean = false,
+    val customLutStrength: Float = 1.0f
 )
 
 @Immutable
@@ -258,7 +287,9 @@ data class ColorGradeParams(
     val vibrance: Float = 0f,
     val sharpness: Float = 0f,
     val vignette: Float = 0f,
-    val profile: ColorProfile = ColorProfile.APPLE_NATURAL
+    val profile: ColorProfile = ColorProfile.APPLE_NATURAL,
+    val customLutId: String? = null,
+    val customLutStrength: Float = 1.0f
 )
 
 @Immutable
@@ -360,7 +391,14 @@ data class CameraUiState(
     val focusPeakingEnabled: Boolean = false,
     val peakingColor: PeakingColor = PeakingColor.RED,
     val zebrasEnabled: Boolean = false,
+    val falseColorEnabled: Boolean = false,
     val liveLutPreviewEnabled: Boolean = true,
+    val customLuts: List<CustomLutItem> = emptyList(),
+    val activeCustomLut: CustomLutItem? = null,
+    val customLutStrength: Float = 1.0f,
+    val availableMics: List<AudioMicOption> = emptyList(),
+    val selectedMicId: Int = -1,
+    val audioMeter: AudioMeterState = AudioMeterState(),
     val histogram: HistogramData = HistogramData(),
     val manualParams: ProManualParams = ProManualParams(),
     val focusExposure: FocusExposureState = FocusExposureState(),
@@ -394,7 +432,9 @@ data class CameraUiState(
             histogramEnabled = showHistogram,
             liveLutEnabled = liveLutPreviewEnabled,
             nightPreviewBoost = gpuBoost,
-            dslrAfScanEnabled = dslrAf.enabled && mode != CaptureMode.CINEMATIC_VIDEO
+            dslrAfScanEnabled = dslrAf.enabled && mode != CaptureMode.CINEMATIC_VIDEO,
+            falseColorEnabled = falseColorEnabled,
+            customLutStrength = customLutStrength
         )
     }
 }

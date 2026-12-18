@@ -49,6 +49,11 @@ class ProGpuViewfinderView(context: Context) : GLSurfaceView(context) {
         renderer.setAnalysisEnabled(enabled)
     }
 
+    fun updateCustomLut(lutData: CubeLutData?) {
+        renderer.setCustomLut(lutData)
+        requestRender()
+    }
+
     fun setCameraStreamFpsHint(fps: Float) {
         AdaptiveRefreshRateManager.setCameraSurfaceFrameRateHint(holder?.surface, fps)
     }
@@ -99,6 +104,11 @@ uniform float uZebraThreshold;
 uniform float uTimeSec;
 uniform vec2 uTexelSize;
 uniform float uNightBoost;
+uniform highp sampler3D uCustomLutTex;
+uniform int uHasCustomLut;
+uniform float uCustomLutSize;
+uniform float uCustomLutStrength;
+uniform int uFalseColor;
 
 in vec2 vTexCoord;
 in vec2 vScreenUv;
@@ -172,6 +182,33 @@ void main() {
     // 2. Real-Time Leica / Apple Color Profile LUT
     if (uLutPreset > 0) {
         color = applyLeicaAppleLut(color, uLutPreset, vScreenUv);
+    }
+
+    // 2B. Part 12: Real Hardware-Trilinear Custom .cube 3D LUT (GL_TEXTURE_3D!)
+    if (uHasCustomLut == 1 && uCustomLutSize > 1.5) {
+        vec3 lutUv = (clamp(color, 0.0, 1.0) * (uCustomLutSize - 1.0) + 0.5) / uCustomLutSize;
+        vec3 lutColor = texture(uCustomLutTex, lutUv).rgb;
+        color = mix(color, lutColor, clamp(uCustomLutStrength, 0.0, 1.0));
+    }
+
+    // 2C. Part 12: Blackmagic Cinema Broadcast IRE False Color Exposure Map
+    if (uFalseColor == 1) {
+        float ire = calcLuma(rawRgb);
+        if (ire <= 0.04) {
+            color = vec3(0.45, 0.06, 0.86); // Crushed Blacks (Purple)
+        } else if (ire <= 0.15) {
+            color = vec3(0.08, 0.30, 0.96); // Deep Shadows (Blue)
+        } else if (ire >= 0.38 && ire <= 0.45) {
+            color = vec3(0.18, 0.86, 0.30); // 18% Middle Gray (Green)
+        } else if (ire >= 0.52 && ire <= 0.60) {
+            color = vec3(1.00, 0.44, 0.72); // Ideal Skin Tone (Pink)
+        } else if (ire >= 0.84 && ire < 0.95) {
+            color = vec3(1.00, 0.88, 0.08); // Hot Highlights (Yellow)
+        } else if (ire >= 0.95) {
+            color = vec3(1.00, 0.08, 0.08); // Clipped Whites (Red)
+        } else {
+            color = vec3(ire);
+        }
     }
 
     // 3. Real-Time 3x3 Sobel GPU Focus Peaking (highlights razor-sharp edges in focus!)
@@ -325,6 +362,19 @@ void main() {
     private var uTimeSecLoc = -1
     private var uTexelSizeLoc = -1
     private var uNightBoostLoc = -1
+    private var uCustomLutTexLoc = -1
+    private var uHasCustomLutLoc = -1
+    private var uCustomLutSizeLoc = -1
+    private var uCustomLutStrengthLoc = -1
+    private var uFalseColorLoc = -1
+
+    private var customLutTexId = 0
+    private var uploadedLutId: String? = null
+    private var uploadedLutSize: Int = 0
+    @Volatile
+    private var pendingCustomLut: CubeLutData? = null
+    @Volatile
+    private var customLutDirty: Boolean = false
 
     private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
@@ -351,6 +401,11 @@ void main() {
 
     fun updateConfig(newConfig: GpuPreviewConfig) {
         config = newConfig
+    }
+
+    fun setCustomLut(lut: CubeLutData?) {
+        pendingCustomLut = lut
+        customLutDirty = true
     }
 
     fun updateStreamGeometry(size: Size, orientation: Int) {
@@ -389,6 +444,11 @@ void main() {
             uTimeSecLoc = GLES30.glGetUniformLocation(program, "uTimeSec")
             uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
             uNightBoostLoc = GLES30.glGetUniformLocation(program, "uNightBoost")
+            uCustomLutTexLoc = GLES30.glGetUniformLocation(program, "uCustomLutTex")
+            uHasCustomLutLoc = GLES30.glGetUniformLocation(program, "uHasCustomLut")
+            uCustomLutSizeLoc = GLES30.glGetUniformLocation(program, "uCustomLutSize")
+            uCustomLutStrengthLoc = GLES30.glGetUniformLocation(program, "uCustomLutStrength")
+            uFalseColorLoc = GLES30.glGetUniformLocation(program, "uFalseColor")
         }
 
         val texIds = IntArray(1)
@@ -435,6 +495,10 @@ void main() {
         }
 
         if (program == 0) return
+        if (customLutDirty) {
+            customLutDirty = false
+            syncCustomLutTexture3d(pendingCustomLut)
+        }
         val cfg = config
         val elapsedSec = ((System.currentTimeMillis() - startTimeMs) % 600_000L) / 1000f
 
@@ -455,7 +519,9 @@ void main() {
             timeSec = elapsedSec,
             texelW = 1f / viewWidth.toFloat(),
             texelH = 1f / viewHeight.toFloat(),
-            nightBoost = cfg.nightPreviewBoost
+            nightBoost = cfg.nightPreviewBoost,
+            falseColor = if (cfg.falseColorEnabled) 1 else 0,
+            customLutStrength = cfg.customLutStrength
         )
 
         // 2. Throttled (~5 Hz) Zero-Stall 160x120 Offscreen FBO Readback -> Live RGB Histogram + AI Frame
@@ -483,7 +549,9 @@ void main() {
             timeSec = 0f,
             texelW = 1f / FBO_W.toFloat(),
             texelH = 1f / FBO_H.toFloat(),
-            nightBoost = cfg.nightPreviewBoost
+            nightBoost = cfg.nightPreviewBoost,
+            falseColor = 0,
+            customLutStrength = cfg.customLutStrength
         )
 
         readbackBytes.rewind()
@@ -622,7 +690,9 @@ void main() {
         timeSec: Float,
         texelW: Float,
         texelH: Float,
-        nightBoost: Float = 0f
+        nightBoost: Float = 0f,
+        falseColor: Int = 0,
+        customLutStrength: Float = 1.0f
     ) {
         GLES30.glUseProgram(program)
 
@@ -642,6 +712,17 @@ void main() {
         if (uTimeSecLoc >= 0) GLES30.glUniform1f(uTimeSecLoc, timeSec)
         if (uTexelSizeLoc >= 0) GLES30.glUniform2f(uTexelSizeLoc, texelW, texelH)
         if (uNightBoostLoc >= 0) GLES30.glUniform1f(uNightBoostLoc, nightBoost)
+        if (uFalseColorLoc >= 0) GLES30.glUniform1i(uFalseColorLoc, falseColor)
+        val hasLut = (customLutTexId != 0 && uploadedLutSize >= 2)
+        if (uHasCustomLutLoc >= 0) GLES30.glUniform1i(uHasCustomLutLoc, if (hasLut) 1 else 0)
+        if (uCustomLutSizeLoc >= 0) GLES30.glUniform1f(uCustomLutSizeLoc, uploadedLutSize.toFloat())
+        if (uCustomLutStrengthLoc >= 0) GLES30.glUniform1f(uCustomLutStrengthLoc, customLutStrength)
+        if (hasLut && uCustomLutTexLoc >= 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, customLutTexId)
+            GLES30.glUniform1i(uCustomLutTexLoc, 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        }
 
         quadVertices.position(0)
         GLES30.glEnableVertexAttribArray(aPositionLoc)
@@ -741,6 +822,52 @@ void main() {
         return shader
     }
 
+
+    private fun syncCustomLutTexture3d(lut: CubeLutData?) {
+        if (lut == null) {
+            uploadedLutId = null
+            uploadedLutSize = 0
+            return
+        }
+        if (lut.id == uploadedLutId && customLutTexId != 0) return
+
+        if (customLutTexId == 0) {
+            val ids = IntArray(1)
+            GLES30.glGenTextures(1, ids, 0)
+            customLutTexId = ids[0]
+        }
+
+        val buf = ByteBuffer.allocateDirect(lut.rgbBytes.size)
+            .order(ByteOrder.nativeOrder())
+            .apply {
+                put(lut.rgbBytes)
+                position(0)
+            }
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, customLutTexId)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D,
+            0,
+            GLES30.GL_RGB8,
+            lut.size,
+            lut.size,
+            lut.size,
+            0,
+            GLES30.GL_RGB,
+            GLES30.GL_UNSIGNED_BYTE,
+            buf
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        uploadedLutId = lut.id
+        uploadedLutSize = lut.size
+    }
+
     fun releaseResources() {
         try {
             surfaceTexture?.setOnFrameAvailableListener(null)
@@ -755,6 +882,12 @@ void main() {
         if (fboTexId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(fboTexId), 0)
             fboTexId = 0
+        }
+        if (customLutTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(customLutTexId), 0)
+            customLutTexId = 0
+            uploadedLutId = null
+            uploadedLutSize = 0
         }
         if (oesTexId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(oesTexId), 0)

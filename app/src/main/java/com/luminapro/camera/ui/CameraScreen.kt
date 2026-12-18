@@ -6,6 +6,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -81,6 +83,15 @@ fun CameraScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val galleryItems by viewModel.galleryItems.collectAsState()
+    val activeCustomLutData by viewModel.activeCustomLutData.collectAsState()
+
+    val cubePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importCubeLutFromUri(uri)
+        }
+    }
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -143,13 +154,19 @@ fun CameraScreen(
         state.lowLightBoostEnabled,
         fe.isLowLightBoostActive,
         fe.liveIso,
-        state.dslrAf.enabled
+        state.dslrAf.enabled,
+        state.falseColorEnabled,
+        state.customLutStrength
     ) {
         state.toGpuPreviewConfig()
     }
 
     LaunchedEffect(gpuViewRef, gpuConfig) {
         gpuViewRef?.updatePreviewConfig(gpuConfig)
+    }
+
+    LaunchedEffect(gpuViewRef, activeCustomLutData) {
+        gpuViewRef?.updateCustomLut(activeCustomLutData)
     }
 
     LaunchedEffect(gpuViewRef, state.isProcessing, state.aiCompositionEnabled, state.mode, state.lockedPersonId, state.dslrAf.enabled) {
@@ -180,15 +197,19 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> gpuViewRef?.onResume()
-                Lifecycle.Event.ON_PAUSE -> gpuViewRef?.onPause()
+                Lifecycle.Event.ON_RESUME -> {
+                    gpuViewRef?.onResume()
+                    if (viewModel.uiState.value.mode == CaptureMode.CINEMATIC_VIDEO) {
+                        viewModel.startAudioPreviewMeter()
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.stopAudioPreviewMeter()
+                    gpuViewRef?.onPause()
+                }
                 else -> {}
             }
         }
@@ -788,6 +809,75 @@ fun CameraScreen(
                         }
                     }
 
+                    // Row 1B: Part 12 Custom .cube 3D LUT Importer & Live Strength
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "CUSTOM .CUBE 3D LUTS",
+                            color = MutedText,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                        Text(
+                            text = state.activeCustomLut?.let { "${it.name} (${(state.customLutStrength * 100f).toInt()}%)" } ?: "NONE",
+                            color = MintOptimal,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PillToggle(
+                            label = "+ IMPORT .CUBE",
+                            active = true,
+                            accent = MintOptimal,
+                            onClick = { cubePickerLauncher.launch(arrayOf("*/*")) }
+                        )
+                        if (state.activeCustomLut != null) {
+                            PillToggle(
+                                label = "LUT OFF",
+                                active = false,
+                                accent = Color.White,
+                                onClick = { viewModel.selectCustomLut(null) }
+                            )
+                        }
+                        state.customLuts.forEach { lut ->
+                            val active = state.activeCustomLut?.id == lut.id
+                            PillToggle(
+                                label = "${lut.name} ${lut.size}³",
+                                active = active,
+                                accent = AppleGold,
+                                onClick = { viewModel.selectCustomLut(if (active) null else lut) }
+                            )
+                        }
+                    }
+                    if (state.activeCustomLut != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("MIX", color = MutedText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                            Slider(
+                                value = state.customLutStrength,
+                                onValueChange = { viewModel.setCustomLutStrength(it) },
+                                valueRange = 0f..1f,
+                                modifier = Modifier.weight(1f).height(26.dp),
+                                colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
+                            )
+                            Text("${(state.customLutStrength * 100f).toInt()}%", color = MintOptimal, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+
                     // Row 2: GPU Monitoring Tools + Hardware Polish
                     Text(
                         text = "GPU MONITORING & ASSISTS",
@@ -820,6 +910,12 @@ fun CameraScreen(
                             active = state.zebrasEnabled,
                             accent = LeicaRed,
                             onClick = { viewModel.toggleZebras() }
+                        )
+                        PillToggle(
+                            label = "FALSE COL",
+                            active = state.falseColorEnabled,
+                            accent = Color(0xFFFF70B8),
+                            onClick = { viewModel.toggleFalseColor() }
                         )
                         PillToggle(
                             label = "RGB HIST",
@@ -870,16 +966,35 @@ fun CameraScreen(
                 }
             }
 
-            // 2D. Floating Compact Live RGB Histogram (Top-Right when enabled)
-            if (state.showHistogram && !state.showTopToolsDrawer) {
+            // 2D. Part 12: Compact IRE False Color Exposure Legend (when False Color is active)
+            if (state.falseColorEnabled && !state.showTopToolsDrawer) {
+                FalseColorLegendPill(onClick = { viewModel.toggleFalseColor() })
+            }
+
+            // 2E. Floating Cinema Scopes Row: Left = Stereo Audio dB VU Meter (CINEMATIC) | Right = Live RGB Histogram
+            if (!state.showTopToolsDrawer && (state.showHistogram || state.mode == CaptureMode.CINEMATIC_VIDEO)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
                 ) {
-                    LiveRgbHistogramCard(
-                        histogram = state.histogram,
-                        onClick = { viewModel.toggleHistogram() }
-                    )
+                    if (state.mode == CaptureMode.CINEMATIC_VIDEO) {
+                        val activeMic = state.availableMics.firstOrNull { it.deviceId == state.selectedMicId }
+                        LiveStereoAudioVuCard(
+                            meter = state.audioMeter,
+                            micTag = activeMic?.shortTag ?: "INT",
+                            onSwitchMic = { viewModel.cycleMicrophone() }
+                        )
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+
+                    if (state.showHistogram) {
+                        LiveRgbHistogramCard(
+                            histogram = state.histogram,
+                            onClick = { viewModel.toggleHistogram() }
+                        )
+                    }
                 }
             }
         }
@@ -1129,9 +1244,17 @@ fun CameraScreen(
                             }
                         }
                         Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val activeMic = state.availableMics.firstOrNull { it.deviceId == state.selectedMicId }
+                            PillToggle(
+                                label = "MIC ${activeMic?.shortTag ?: "INT"}",
+                                active = activeMic?.isExternal == true,
+                                accent = CyanPeak,
+                                onClick = { viewModel.cycleMicrophone() }
+                            )
                             Text("BITRATE", color = MutedText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                             listOf(35, 80, 150, 200).forEach { mbps ->
                                 PillToggle(
@@ -1391,6 +1514,115 @@ private fun CineTelemetryCell(label: String, value: String, valueColor: Color) {
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.ExtraBold
         )
+    }
+}
+
+@Composable
+private fun FalseColorLegendPill(onClick: () -> Unit) {
+    val swatches = listOf(
+        Color(0xFF730FDB) to "0%",
+        Color(0xFF144CF5) to "10%",
+        Color(0xFF2EDB4D) to "42% GRAY",
+        Color(0xFFFF70B8) to "56% SKIN",
+        Color(0xFFFFE014) to "88%",
+        Color(0xFFFF1414) to "95%+"
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xBF07090E))
+            .border(1.dp, SubtleBorder, RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        swatches.forEach { (col, txt) ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(col))
+                Text(txt, color = Color.White.copy(alpha = 0.85f), fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveStereoAudioVuCard(
+    meter: AudioMeterState,
+    micTag: String,
+    onSwitchMic: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(136.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xB807090E))
+            .border(1.dp, if (meter.isClipping) LeicaRed else SubtleBorder, RoundedCornerShape(12.dp))
+            .clickable { onSwitchMic() }
+            .padding(horizontal = 7.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "MIC $micTag",
+                color = CyanPeak,
+                fontSize = 8.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.ExtraBold
+            )
+            val peakDb = max(meter.leftDb, meter.rightDb).roundToInt()
+            Text(
+                text = if (meter.isClipping) "CLIP!" else "${peakDb}dB",
+                color = if (meter.isClipping) LeicaRed else AppleGold,
+                fontSize = 8.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        // Stereo L / R Segmented dB Peak Bars (Green -> Gold -> Red)
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            val segments = 18
+            val gap = 2.5f
+            val labelW = 14f
+            val usableW = (w - labelW).coerceAtLeast(20f)
+            val segW = (usableW - gap * (segments - 1)) / segments.toFloat()
+            val barH = (h - 5f) * 0.5f
+
+            fun drawChannelBar(yTop: Float, levelNorm: Float, peakNorm: Float) {
+                val litCount = (levelNorm * segments).roundToInt().coerceIn(0, segments)
+                val peakIdx = (peakNorm * (segments - 1)).roundToInt().coerceIn(0, segments - 1)
+                for (i in 0 until segments) {
+                    val x = labelW + i * (segW + gap)
+                    val segFrac = i.toFloat() / segments.toFloat()
+                    val activeCol = when {
+                        segFrac >= 0.85f -> LeicaRed
+                        segFrac >= 0.65f -> AppleGold
+                        else -> MintOptimal
+                    }
+                    val col = when {
+                        i < litCount -> activeCol
+                        i == peakIdx && peakNorm > 0.05f -> Color.White
+                        else -> Color.White.copy(alpha = 0.12f)
+                    }
+                    drawRect(color = col, topLeft = Offset(x, yTop), size = Size(segW, barH))
+                }
+            }
+
+            drawChannelBar(0f, meter.leftNorm, meter.peakLeftNorm)
+            drawChannelBar(barH + 4f, meter.rightNorm, meter.peakRightNorm)
+        }
     }
 }
 

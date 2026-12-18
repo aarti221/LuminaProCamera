@@ -14,7 +14,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.luminapro.camera.ai.AiVisionAnalyzer
 import com.luminapro.camera.engine.CapturedHdrFrame
+import com.luminapro.camera.engine.AudioMeterAndMicManager
 import com.luminapro.camera.engine.ProCamera2Controller
+import com.luminapro.camera.gpu.CubeLutData
+import com.luminapro.camera.gpu.CubeLutManager
 import com.luminapro.camera.model.*
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import com.luminapro.camera.storage.MediaExportManager
@@ -41,6 +44,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val cameraController = ProCamera2Controller(application)
     val mediaExport = MediaExportManager(application)
     val aiAnalyzer = AiVisionAnalyzer()
+    val cubeLutManager = CubeLutManager(application)
+    val audioMeterManager = AudioMeterAndMicManager(application)
+
+    private val _activeCustomLutData = MutableStateFlow<CubeLutData?>(null)
+    val activeCustomLutData: StateFlow<CubeLutData?> = _activeCustomLutData.asStateFlow()
 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
@@ -53,6 +61,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private var lastAutoCaptureTimeMs: Long = 0L
     private var recordingTimerJob: Job? = null
+    private var recordingVuJob: Job? = null
     private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var onPreviewGeometryReady: ((Size, Int) -> Unit)? = null
@@ -61,6 +70,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         refreshGallery()
+        refreshCustomLuts()
+        refreshMicrophones()
         cameraController.onLiveTelemetry = { telemetry ->
             _uiState.update { s ->
                 val fe = s.focusExposure
@@ -144,6 +155,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val logActive = (mode == CaptureMode.CINEMATIC_VIDEO && stateNow.logVideoEnabled)
         val llbActive = (mode == CaptureMode.NIGHT && stateNow.lowLightBoostEnabled)
         cameraController.updateControls(logToneCurve = logActive, lowLightBoostEnabled = llbActive)
+        if (mode == CaptureMode.CINEMATIC_VIDEO) {
+            refreshMicrophones()
+            if (!stateNow.isRecordingVideo) startAudioPreviewMeter()
+        } else {
+            stopAudioPreviewMeter()
+        }
     }
 
     fun cycleOutputFormat() {
@@ -397,6 +414,122 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.zebrasEnabled
         _uiState.update { it.copy(zebrasEnabled = next) }
         showToast(if (next) "Highlight Zebras ON (94% IRE)" else "Highlight Zebras OFF")
+    }
+
+    // =========================================================================
+    // PART 12: CUSTOM .CUBE 3D LUT IMPORTER + FALSE COLOR + STEREO AUDIO VU & MIC
+    // =========================================================================
+    fun toggleFalseColor() {
+        val next = !_uiState.value.falseColorEnabled
+        _uiState.update { it.copy(falseColorEnabled = next) }
+        showToast(if (next) "IRE False Color Scope ON" else "False Color Scope OFF")
+    }
+
+    fun refreshCustomLuts() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val luts = cubeLutManager.listSavedLuts()
+            _uiState.update { s ->
+                val stillExists = s.activeCustomLut?.let { act -> luts.firstOrNull { it.id == act.id } }
+                if (stillExists == null && s.activeCustomLut != null) {
+                    _activeCustomLutData.value = null
+                }
+                s.copy(customLuts = luts, activeCustomLut = stillExists)
+            }
+        }
+    }
+
+    fun importCubeLutFromUri(uri: Uri, onImported: (CustomLutItem) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = cubeLutManager.importCubeFromUri(uri)
+            res.onSuccess { item ->
+                val data = cubeLutManager.loadLutData(item)
+                val updatedList = cubeLutManager.listSavedLuts()
+                _activeCustomLutData.value = data
+                _uiState.update {
+                    it.copy(
+                        customLuts = updatedList,
+                        activeCustomLut = item,
+                        liveLutPreviewEnabled = true
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    showToast("Loaded .cube 3D LUT: ${item.name} (${item.size}³)")
+                    onImported(item)
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    showToast("LUT Import Failed: ${err.message ?: "Invalid .cube file"}")
+                }
+            }
+        }
+    }
+
+    fun selectCustomLut(item: CustomLutItem?) {
+        if (item == null) {
+            _activeCustomLutData.value = null
+            _uiState.update { it.copy(activeCustomLut = null) }
+            showToast("Custom 3D LUT OFF")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val data = cubeLutManager.loadLutData(item)
+            if (data != null) {
+                _activeCustomLutData.value = data
+                _uiState.update { it.copy(activeCustomLut = item, liveLutPreviewEnabled = true) }
+                withContext(Dispatchers.Main) {
+                    showToast("3D LUT Active: ${item.name} (${item.size}³)")
+                }
+            } else {
+                withContext(Dispatchers.Main) { showToast("Could not decode .cube file") }
+            }
+        }
+    }
+
+    fun setCustomLutStrength(strength: Float) {
+        _uiState.update { it.copy(customLutStrength = strength.coerceIn(0f, 1f)) }
+    }
+
+    fun deleteCustomLut(item: CustomLutItem) {
+        viewModelScope.launch(Dispatchers.IO) {
+            cubeLutManager.deleteLut(item)
+            if (_uiState.value.activeCustomLut?.id == item.id) {
+                _activeCustomLutData.value = null
+            }
+            refreshCustomLuts()
+            withContext(Dispatchers.Main) { showToast("Removed LUT: ${item.name}") }
+        }
+    }
+
+    fun refreshMicrophones() {
+        val mics = audioMeterManager.discoverMicrophones()
+        _uiState.update { s ->
+            val validSel = mics.firstOrNull { it.deviceId == s.selectedMicId } ?: mics.firstOrNull()
+            val selId = validSel?.deviceId ?: -1
+            audioMeterManager.setPreferredMic(selId)
+            s.copy(availableMics = mics, selectedMicId = selId)
+        }
+    }
+
+    fun cycleMicrophone() {
+        val mics = audioMeterManager.discoverMicrophones()
+        if (mics.isEmpty()) return
+        val curIdx = mics.indexOfFirst { it.deviceId == _uiState.value.selectedMicId }.coerceAtLeast(0)
+        val next = mics[(curIdx + 1) % mics.size]
+        audioMeterManager.setPreferredMic(next.deviceId)
+        _uiState.update { it.copy(availableMics = mics, selectedMicId = next.deviceId) }
+        showToast("Mic Input: ${next.label}")
+    }
+
+    fun startAudioPreviewMeter() {
+        if (_uiState.value.mode != CaptureMode.CINEMATIC_VIDEO || _uiState.value.isRecordingVideo) return
+        audioMeterManager.startPreviewMetering { levels ->
+            _uiState.update { it.copy(audioMeter = levels) }
+        }
+    }
+
+    fun stopAudioPreviewMeter() {
+        audioMeterManager.stopPreviewMetering()
+        _uiState.update { it.copy(audioMeter = AudioMeterState()) }
     }
 
     fun toggleHistogram() {
@@ -1673,6 +1806,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun toggleVideoRecording() {
         val state = _uiState.value
         if (!state.isRecordingVideo) {
+            // Release preview AudioRecord BEFORE MediaRecorder claims the microphone!
+            audioMeterManager.stopPreviewMetering()
+            val prefMicDevice = audioMeterManager.findAudioDeviceInfo(state.selectedMicId)
             val file = mediaExport.createVideoOutputFile()
             val started = cameraController.startVideoRecording(
                 outputFile = file,
@@ -1680,6 +1816,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 dynamicRange = state.videoDynamicRange,
                 resolution = state.videoResolution,
                 targetFps = state.videoFps,
+                preferredAudioDevice = prefMicDevice,
                 onError = { showToast(it) }
             )
             if (started) {
@@ -1691,11 +1828,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update { it.copy(recordingElapsedSec = it.recordingElapsedSec + 1) }
                     }
                 }
+                recordingVuJob?.cancel()
+                recordingVuJob = viewModelScope.launch {
+                    while (isActive) {
+                        delay(60L)
+                        val amp = cameraController.getRecordingMaxAmplitude()
+                        val meter = audioMeterManager.computeStateFromRecorderAmplitude(amp)
+                        _uiState.update { it.copy(audioMeter = meter) }
+                    }
+                }
+            } else {
+                startAudioPreviewMeter()
             }
         } else {
             recordingTimerJob?.cancel()
+            recordingVuJob?.cancel()
             val file = cameraController.stopVideoRecording { showToast(it) }
             _uiState.update { it.copy(isRecordingVideo = false, recordingElapsedSec = 0) }
+            if (_uiState.value.mode == CaptureMode.CINEMATIC_VIDEO) {
+                startAudioPreviewMeter()
+            }
             if (file != null) {
                 viewModelScope.launch(Dispatchers.IO) {
                     val uri = mediaExport.publishVideoToMediaStore(file)
@@ -1706,24 +1858,45 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun applyColorProfile(src: Bitmap, profile: ColorProfile): Bitmap {
-        if (profile == ColorProfile.APPLE_NATURAL) return src
-        val dst = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        NativeImageEngine.nativeApplyColorGrade(
-            srcBitmap = src,
-            dstBitmap = dst,
-            exposure = 0f,
-            contrast = 0f,
-            highlights = 0f,
-            shadows = 0f,
-            temperature = 0f,
-            tint = 0f,
-            saturation = 0f,
-            vibrance = 0f,
-            sharpness = 0f,
-            vignette = 0f,
-            lutPreset = profile.lutIndex
-        )
-        return dst
+        val customLut = _activeCustomLutData.value
+        val customStrength = _uiState.value.customLutStrength
+        val applyBuiltIn = (profile != ColorProfile.APPLE_NATURAL)
+        val applyCustom = (customLut != null && customStrength > 0.01f)
+        if (!applyBuiltIn && !applyCustom) return src
+
+        var stage = src
+        if (applyBuiltIn) {
+            val graded = Bitmap.createBitmap(stage.width, stage.height, Bitmap.Config.ARGB_8888)
+            NativeImageEngine.nativeApplyColorGrade(
+                srcBitmap = stage,
+                dstBitmap = graded,
+                exposure = 0f,
+                contrast = 0f,
+                highlights = 0f,
+                shadows = 0f,
+                temperature = 0f,
+                tint = 0f,
+                saturation = 0f,
+                vibrance = 0f,
+                sharpness = 0f,
+                vignette = 0f,
+                lutPreset = profile.lutIndex
+            )
+            stage = graded
+        }
+        if (applyCustom && customLut != null) {
+            val lutDst = Bitmap.createBitmap(stage.width, stage.height, Bitmap.Config.ARGB_8888)
+            NativeImageEngine.nativeApplyCube3dLut(
+                srcBitmap = stage,
+                dstBitmap = lutDst,
+                lutData = customLut.rgbFloats,
+                lutSize = customLut.size,
+                strength = customStrength
+            )
+            if (stage !== src) stage.recycle()
+            stage = lutDst
+        }
+        return stage
     }
 
     private fun finishCapture(uri: Uri?, message: String) {
@@ -1761,6 +1934,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        audioMeterManager.stopPreviewMetering()
         cameraController.closeCamera()
         cameraController.stopBackgroundThread()
         aiAnalyzer.close()

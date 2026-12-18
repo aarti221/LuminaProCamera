@@ -102,6 +102,11 @@ class ProGpuVideoPlayerView(context: Context) : GLSurfaceView(context) {
         requestRender()
     }
 
+    fun updateCustomLut(lutData: CubeLutData?) {
+        renderer.setCustomLut(lutData)
+        requestRender()
+    }
+
     fun togglePlayPause() {
         val mp = mediaPlayer ?: return
         try {
@@ -281,6 +286,10 @@ uniform float uTint;
 uniform float uSaturation;
 uniform float uVibrance;
 uniform float uVignette;
+uniform highp sampler3D uCustomLutTex;
+uniform int uHasCustomLut;
+uniform float uCustomLutSize;
+uniform float uCustomLutStrength;
 
 in vec2 vTexCoord;
 in vec2 vScreenUv;
@@ -344,6 +353,12 @@ void main() {
         float bw = dot(c, vec3(0.25, 0.62, 0.13));
         bw = (bw - 0.5) * 1.28 + 0.5;
         c = vec3(bw);
+    }
+
+    // 6B. Part 12: Custom .cube 3D LUT (Hardware Trilinear GL_TEXTURE_3D!)
+    if (uHasCustomLut == 1 && uCustomLutSize > 1.5) {
+        vec3 lutUv = (clamp(c, 0.0, 1.0) * (uCustomLutSize - 1.0) + 0.5) / uCustomLutSize;
+        c = mix(c, texture(uCustomLutTex, lutUv).rgb, clamp(uCustomLutStrength, 0.0, 1.0));
     }
 
     // 7. Saturation & Vibrance
@@ -450,6 +465,18 @@ void main() {
     private var uSaturationLoc = -1
     private var uVibranceLoc = -1
     private var uVignetteLoc = -1
+    private var uCustomLutTexLoc = -1
+    private var uHasCustomLutLoc = -1
+    private var uCustomLutSizeLoc = -1
+    private var uCustomLutStrengthLoc = -1
+
+    private var customLutTexId = 0
+    private var uploadedLutId: String? = null
+    private var uploadedLutSize: Int = 0
+    @Volatile
+    private var pendingCustomLut: CubeLutData? = null
+    @Volatile
+    private var customLutDirty: Boolean = false
 
     private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
@@ -473,6 +500,11 @@ void main() {
         grade = params
         logTo709 = applyLog709
         showOriginal = original
+    }
+
+    fun setCustomLut(lut: CubeLutData?) {
+        pendingCustomLut = lut
+        customLutDirty = true
     }
 
     fun updateVideoDimensions(w: Int, h: Int) {
@@ -509,6 +541,10 @@ void main() {
             uSaturationLoc = GLES30.glGetUniformLocation(program, "uSaturation")
             uVibranceLoc = GLES30.glGetUniformLocation(program, "uVibrance")
             uVignetteLoc = GLES30.glGetUniformLocation(program, "uVignette")
+            uCustomLutTexLoc = GLES30.glGetUniformLocation(program, "uCustomLutTex")
+            uHasCustomLutLoc = GLES30.glGetUniformLocation(program, "uHasCustomLut")
+            uCustomLutSizeLoc = GLES30.glGetUniformLocation(program, "uCustomLutSize")
+            uCustomLutStrengthLoc = GLES30.glGetUniformLocation(program, "uCustomLutStrength")
         }
 
         val tex = IntArray(1)
@@ -552,6 +588,10 @@ void main() {
             }
         }
         if (program == 0) return
+        if (customLutDirty) {
+            customLutDirty = false
+            syncCustomLutTexture3d(pendingCustomLut)
+        }
 
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -585,6 +625,16 @@ void main() {
         if (uSaturationLoc >= 0) GLES30.glUniform1f(uSaturationLoc, g.saturation)
         if (uVibranceLoc >= 0) GLES30.glUniform1f(uVibranceLoc, g.vibrance)
         if (uVignetteLoc >= 0) GLES30.glUniform1f(uVignetteLoc, g.vignette)
+        val hasLut = (customLutTexId != 0 && uploadedLutSize >= 2)
+        if (uHasCustomLutLoc >= 0) GLES30.glUniform1i(uHasCustomLutLoc, if (hasLut) 1 else 0)
+        if (uCustomLutSizeLoc >= 0) GLES30.glUniform1f(uCustomLutSizeLoc, uploadedLutSize.toFloat())
+        if (uCustomLutStrengthLoc >= 0) GLES30.glUniform1f(uCustomLutStrengthLoc, g.customLutStrength)
+        if (hasLut && uCustomLutTexLoc >= 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, customLutTexId)
+            GLES30.glUniform1i(uCustomLutTexLoc, 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        }
 
         quadVertices.position(0)
         GLES30.glEnableVertexAttribArray(aPositionLoc)
@@ -668,12 +718,64 @@ void main() {
         return shader
     }
 
+
+    private fun syncCustomLutTexture3d(lut: CubeLutData?) {
+        if (lut == null) {
+            uploadedLutId = null
+            uploadedLutSize = 0
+            return
+        }
+        if (lut.id == uploadedLutId && customLutTexId != 0) return
+
+        if (customLutTexId == 0) {
+            val ids = IntArray(1)
+            GLES30.glGenTextures(1, ids, 0)
+            customLutTexId = ids[0]
+        }
+
+        val buf = ByteBuffer.allocateDirect(lut.rgbBytes.size)
+            .order(ByteOrder.nativeOrder())
+            .apply {
+                put(lut.rgbBytes)
+                position(0)
+            }
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, customLutTexId)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D,
+            0,
+            GLES30.GL_RGB8,
+            lut.size,
+            lut.size,
+            lut.size,
+            0,
+            GLES30.GL_RGB,
+            GLES30.GL_UNSIGNED_BYTE,
+            buf
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, 0)
+        uploadedLutId = lut.id
+        uploadedLutSize = lut.size
+    }
+
     fun releaseResources() {
         try {
             surfaceTexture?.setOnFrameAvailableListener(null)
             surfaceTexture?.release()
             surfaceTexture = null
         } catch (_: Exception) {
+        }
+        if (customLutTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(customLutTexId), 0)
+            customLutTexId = 0
+            uploadedLutId = null
+            uploadedLutSize = 0
         }
         if (oesTexId != 0) {
             GLES30.glDeleteTextures(1, intArrayOf(oesTexId), 0)
