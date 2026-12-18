@@ -21,6 +21,16 @@ data class PortraitMaskResult(
     val personCoverage: Float
 )
 
+data class GalleryPersonDetectionResult(
+    val confidence: FloatArray,
+    val width: Int,
+    val height: Int,
+    val personDetected: Boolean,
+    val personCount: Int,
+    val personBoxes: List<RectF>,
+    val personCoverage: Float
+)
+
 class AiVisionAnalyzer {
 
     private val faceDetector = FaceDetection.getClient(
@@ -28,6 +38,13 @@ class AiVisionAnalyzer {
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .enableTracking()
             .setMinFaceSize(0.08f)
+            .build()
+    )
+
+    private val accurateFaceDetector = FaceDetection.getClient(
+        FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setMinFaceSize(0.05f)
             .build()
     )
 
@@ -212,8 +229,66 @@ class AiVisionAnalyzer {
         return (1.0 - abs(avg - 0.50) * 2.1).toFloat().coerceIn(0.2f, 1.0f)
     }
 
+
+    /**
+     * Dedicated On-Device Person Detection for the Gallery Portrait Studio.
+     * Combines high-accuracy ML Kit Face/Person Detection (for counting & locating people)
+     * with full-body ML Kit Selfie/Person Segmentation (for hair-strand-ready pixel masks).
+     */
+    suspend fun detectPeopleForGalleryPortrait(bitmap: Bitmap): GalleryPersonDetectionResult {
+        return try {
+            val input = InputImage.fromBitmap(bitmap, 0)
+            val maskResult = generatePortraitMask(bitmap)
+            val faces = try {
+                accurateFaceDetector.process(input).await()
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            val w = bitmap.width.toFloat().coerceAtLeast(1f)
+            val h = bitmap.height.toFloat().coerceAtLeast(1f)
+            val boxes = faces.map { face ->
+                val b = face.boundingBox
+                RectF(
+                    ((b.left - b.width() * 0.45f) / w).coerceIn(0f, 1f),
+                    ((b.top - b.height() * 0.35f) / h).coerceIn(0f, 1f),
+                    ((b.right + b.width() * 0.45f) / w).coerceIn(0f, 1f),
+                    ((b.bottom + b.height() * 2.2f) / h).coerceIn(0f, 1f)
+                )
+            }
+
+            val detected = maskResult.personDetected || (faces.isNotEmpty() && maskResult.personCoverage > 0.006f)
+            val estimatedCount = when {
+                faces.isNotEmpty() -> faces.size
+                detected -> 1
+                else -> 0
+            }
+
+            GalleryPersonDetectionResult(
+                confidence = maskResult.confidence,
+                width = maskResult.width,
+                height = maskResult.height,
+                personDetected = detected,
+                personCount = estimatedCount,
+                personBoxes = boxes,
+                personCoverage = maskResult.personCoverage
+            )
+        } catch (_: Exception) {
+            GalleryPersonDetectionResult(
+                confidence = FloatArray(1) { 0f },
+                width = 1,
+                height = 1,
+                personDetected = false,
+                personCount = 0,
+                personBoxes = emptyList(),
+                personCoverage = 0f
+            )
+        }
+    }
+
     fun close() {
         faceDetector.close()
+        accurateFaceDetector.close()
         selfieSegmenter.close()
     }
 }

@@ -2247,4 +2247,147 @@ Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeGenerateUltraHdrG
 }
 
 
+
+// =============================================================================
+// PART 8: GALLERY PORTRAIT STUDIO — MANUAL BLUR/SHARP + PERSON DETECTION ENGINE
+// Takes ANY gallery photo (srcBitmap) and the user's painted + person-detected
+// maskBitmap (Red channel: 255 = Keep Sharp, 0 = Add Blur), applies optional
+// feathering and 3-Channel RGB Color-Guided Edge Matting so hair & silhouettes
+// stay razor-sharp, and packs the result into outDepthAlphaBitmap (R=Alpha,
+// G=Continuous Depth, B=Coarse Mask) for our 44-tap Optical Bokeh Renderer!
+// =============================================================================
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeBuildManualPortraitDepthMap(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jobject srcBitmap,
+        jobject maskBitmap,
+        jobject outDepthAlphaBitmap,
+        jfloat featherStrength,
+        jboolean edgeAwareMatting) {
+
+    AndroidBitmapInfo srcInfo{}, maskInfo{}, outInfo{};
+    if (AndroidBitmap_getInfo(env, srcBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, maskBitmap, &maskInfo) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        AndroidBitmap_getInfo(env, outDepthAlphaBitmap, &outInfo) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return JNI_FALSE;
+    }
+
+    const int w = static_cast<int>(outInfo.width);
+    const int h = static_cast<int>(outInfo.height);
+    const int mw = static_cast<int>(maskInfo.width);
+    const int mh = static_cast<int>(maskInfo.height);
+    if (static_cast<int>(srcInfo.width) != w || static_cast<int>(srcInfo.height) != h || mw <= 1 || mh <= 1) {
+        return JNI_FALSE;
+    }
+
+    void* srcRaw = nullptr;
+    void* maskRaw = nullptr;
+    void* outRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, srcBitmap, &srcRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (AndroidBitmap_lockPixels(env, maskBitmap, &maskRaw) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        return JNI_FALSE;
+    }
+    if (AndroidBitmap_lockPixels(env, outDepthAlphaBitmap, &outRaw) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        AndroidBitmap_unlockPixels(env, srcBitmap);
+        AndroidBitmap_unlockPixels(env, maskBitmap);
+        return JNI_FALSE;
+    }
+
+    const auto* srcPx = static_cast<const uint32_t*>(srcRaw);
+    const auto* maskPx = static_cast<const uint32_t*>(maskRaw);
+    auto* outPx = static_cast<uint32_t*>(outRaw);
+    const int totalPx = w * h;
+
+    // Step 1: Bilinearly upsample user/AI mask (Red channel 0..255 -> 0.0..1.0)
+    std::vector<float> coarseMask(totalPx, 1.0f);
+    const float mxScale = static_cast<float>(mw - 1) / static_cast<float>(std::max(1, w - 1));
+    const float myScale = static_cast<float>(mh - 1) / static_cast<float>(std::max(1, h - 1));
+
+    parallelForRows(h, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            float fy = static_cast<float>(y) * myScale;
+            int y0 = static_cast<int>(fy);
+            int y1 = std::min(y0 + 1, mh - 1);
+            float wy = fy - y0;
+            int row = y * w;
+            for (int x = 0; x < w; ++x) {
+                float fx = static_cast<float>(x) * mxScale;
+                int x0 = static_cast<int>(fx);
+                int x1 = std::min(x0 + 1, mw - 1);
+                float wx = fx - x0;
+
+                float m00 = static_cast<float>(maskPx[y0 * mw + x0] & 0xFF) * (1.0f / 255.0f);
+                float m10 = static_cast<float>(maskPx[y0 * mw + x1] & 0xFF) * (1.0f / 255.0f);
+                float m01 = static_cast<float>(maskPx[y1 * mw + x0] & 0xFF) * (1.0f / 255.0f);
+                float m11 = static_cast<float>(maskPx[y1 * mw + x1] & 0xFF) * (1.0f / 255.0f);
+
+                coarseMask[row + x] =
+                    m00 * (1.0f - wx) * (1.0f - wy) + m10 * wx * (1.0f - wy) +
+                    m01 * (1.0f - wx) * wy + m11 * wx * wy;
+            }
+        }
+    });
+
+    // Step 2: Optional smooth feathering around brush strokes
+    std::vector<float> featheredMask;
+    int featherRadius = static_cast<int>(std::lround(clampf(featherStrength, 0.0f, 1.0f) * std::max(4.0f, static_cast<float>(std::max(w, h)) * 0.014f)));
+    if (featherRadius >= 1) {
+        boxBlurFloat(coarseMask, featheredMask, w, h, featherRadius);
+    } else {
+        featheredMask = coarseMask;
+    }
+
+    // Step 3: Optional 3-Channel RGB Color-Guided Edge Matting (snaps mask cleanly to hair & object edges!)
+    std::vector<float> finalAlpha;
+    if (edgeAwareMatting == JNI_TRUE) {
+        std::vector<float> guideR(totalPx), guideG(totalPx), guideB(totalPx);
+        parallelForRows(h, [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                int row = y * w;
+                for (int x = 0; x < w; ++x) {
+                    int i = row + x;
+                    uint32_t p = srcPx[i];
+                    guideR[i] = static_cast<float>(p & 0xFF) * (1.0f / 255.0f);
+                    guideG[i] = static_cast<float>((p >> 8) & 0xFF) * (1.0f / 255.0f);
+                    guideB[i] = static_cast<float>((p >> 16) & 0xFF) * (1.0f / 255.0f);
+                }
+            }
+        });
+        int guideRRad = std::max(6, std::min(18, std::max(w, h) / 90));
+        colorGuidedFilterAlpha(guideR, guideG, guideB, featheredMask, finalAlpha, w, h, guideRRad, 0.0012f);
+    } else {
+        finalAlpha = featheredMask;
+    }
+
+    // Step 4: Pack into outDepthAlphaBitmap (R = Sharp Alpha Matte, G = Optical Depth, B = Core Mask)
+    parallelForRows(h, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            int row = y * w;
+            for (int x = 0; x < w; ++x) {
+                int i = row + x;
+                float a = clampf(finalAlpha[i], 0.0f, 1.0f);
+                // Smooth optical depth: sharp regions sit at 0.04, blurred regions transition smoothly to 0.94
+                float depth = 0.04f + (1.0f - a) * 0.90f;
+                uint8_t rByte = toByte(a * 255.0f);
+                uint8_t gByte = toByte(depth * 255.0f);
+                uint8_t bByte = toByte(clampf(coarseMask[i], 0.0f, 1.0f) * 255.0f);
+
+                outPx[i] = (0xFFu << 24) |
+                           (static_cast<uint32_t>(bByte) << 16) |
+                           (static_cast<uint32_t>(gByte) << 8) |
+                           static_cast<uint32_t>(rByte);
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, srcBitmap);
+    AndroidBitmap_unlockPixels(env, maskBitmap);
+    AndroidBitmap_unlockPixels(env, outDepthAlphaBitmap);
+    LOGI("Built Manual Portrait Studio DepthMap (%dx%d, feather=%d, edgeMatte=%d)",
+         w, h, featherRadius, edgeAwareMatting == JNI_TRUE ? 1 : 0);
+    return JNI_TRUE;
+}
+
 } // extern "C"

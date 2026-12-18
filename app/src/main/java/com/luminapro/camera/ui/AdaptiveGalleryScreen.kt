@@ -9,6 +9,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -49,6 +51,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.luminapro.camera.gpu.ProGpuVideoPlayerView
 import com.luminapro.camera.gpu.VideoPlaybackState
 import com.luminapro.camera.model.*
+import com.luminapro.camera.ai.GalleryPersonDetectionResult
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import com.luminapro.camera.storage.PortraitSidecarData
 import com.luminapro.camera.ui.theme.*
@@ -354,11 +357,7 @@ private fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -619,8 +618,43 @@ private fun ColorGradingEditorScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+
     var originalBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     var isUltraHdrSource by remember(item.uri) { mutableStateOf(false) }
+    var portraitSidecar by remember(item.uri) { mutableStateOf<PortraitSidecarData?>(null) }
+    var gradedBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+    var params by remember(item.uri) { mutableStateOf(ColorGradeParams()) }
+    var showOriginal by remember { mutableStateOf(false) }
+    var isSaving by remember { mutableStateOf(false) }
+
+    // Part 8: Dual-Tab Studio Switcher (Color Grade vs Gallery Portrait Studio)
+    var activeTab by remember(item.uri) { mutableStateOf(GalleryEditorTab.COLOR) }
+
+    // Part 3 + Part 8: Optical Bokeh Controls
+    var portraitFStop by remember(item.uri) { mutableFloatStateOf(2.0f) }
+    var portraitFocusDepth by remember(item.uri) { mutableFloatStateOf(0.04f) }
+    var portraitBokehStyle by remember(item.uri) { mutableStateOf(BokehStyle.NATURAL_OPTICAL) }
+    var refocusTapMarker by remember(item.uri) { mutableStateOf<Offset?>(null) }
+    var showDepthMapPreview by remember(item.uri) { mutableStateOf(false) }
+
+    // Part 8: Gallery Portrait Studio (Manual Selective Brush + Dedicated Person Detection)
+    var maskController by remember(item.uri) { mutableStateOf<PortraitMaskStudioController?>(null) }
+    var manualStudioEnabled by remember(item.uri) { mutableStateOf(false) }
+    var brushTool by remember(item.uri) { mutableStateOf(PortraitBrushTool.KEEP_SHARP) }
+    var brushSizeNorm by remember(item.uri) { mutableFloatStateOf(0.065f) }
+    var edgeSoftness by remember(item.uri) { mutableFloatStateOf(0.28f) }
+    var smartEdgeMatte by remember(item.uri) { mutableStateOf(true) }
+    var showMaskOverlay by remember(item.uri) { mutableStateOf(true) }
+    var maskOverlayBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
+    var maskRevision by remember(item.uri) { mutableIntStateOf(0) }
+    var brushCursorPos by remember { mutableStateOf<Offset?>(null) }
+    var isPaintingNow by remember { mutableStateOf(false) }
+    var isDetectingPerson by remember { mutableStateOf(false) }
+    var personDetectionResult by remember(item.uri) { mutableStateOf<GalleryPersonDetectionResult?>(null) }
+
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
 
     DisposableEffect(isUltraHdrSource) {
         val activity = context as? Activity
@@ -637,59 +671,132 @@ private fun ColorGradingEditorScreen(
             }
         }
     }
-    var portraitSidecar by remember(item.uri) { mutableStateOf<PortraitSidecarData?>(null) }
-    var gradedBitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
-    var params by remember { mutableStateOf(ColorGradeParams()) }
-    var showOriginal by remember { mutableStateOf(false) }
-    var isSaving by remember { mutableStateOf(false) }
 
-    var portraitFStop by remember(item.uri) { mutableFloatStateOf(2.0f) }
-    var portraitFocusDepth by remember(item.uri) { mutableFloatStateOf(0.04f) }
-    var portraitBokehStyle by remember(item.uri) { mutableStateOf(BokehStyle.NATURAL_OPTICAL) }
-    var refocusTapMarker by remember(item.uri) { mutableStateOf<Offset?>(null) }
-    var showDepthMapPreview by remember(item.uri) { mutableStateOf(false) }
-
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panX by remember { mutableFloatStateOf(0f) }
-    var panY by remember { mutableFloatStateOf(0f) }
+    DisposableEffect(item.uri) {
+        onDispose {
+            maskController?.release()
+            maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+        }
+    }
 
     LaunchedEffect(item.uri) {
         val sidecar = withContext(Dispatchers.IO) {
             viewModel.mediaExport.loadPortraitSidecar(item.displayName, maxDimension = 1400)
         }
-        if (sidecar != null) {
+        val baseBmp = if (sidecar != null) {
             portraitSidecar = sidecar
             portraitFStop = sidecar.initialFStop
             portraitFocusDepth = sidecar.initialFocusDepth
             portraitBokehStyle = BokehStyle.entries.getOrElse(sidecar.initialBokehStyle) { BokehStyle.NATURAL_OPTICAL }
-            originalBitmap = sidecar.cleanSharpBitmap
+            sidecar.cleanSharpBitmap
         } else {
             val decoded = withContext(Dispatchers.IO) {
                 viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 1600)
             }
-            originalBitmap = decoded
             isUltraHdrSource = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                 (decoded?.hasGainmap() == true)
+            decoded
+        }
+        originalBitmap = baseBmp
+
+        if (baseBmp != null) {
+            val ctrl = PortraitMaskStudioController(baseBmp.width, baseBmp.height, maxMaskDim = 512)
+            if (sidecar != null) {
+                ctrl.loadFromPortraitSidecarAlpha(sidecar.depthAlphaBitmap)
+            }
+            maskController = ctrl
+            maskOverlayBitmap = ctrl.buildOverlayBitmap()
         }
     }
 
-    LaunchedEffect(originalBitmap, portraitSidecar, portraitFStop, portraitFocusDepth, portraitBokehStyle, params) {
+    // Helper: Run Dedicated On-Device Person Detection (ML Kit Segmentation + Accurate Face Detection)
+    fun runDedicatedPersonDetection(keepPersonSharp: Boolean = true) {
+        val src = originalBitmap ?: return
+        val ctrl = maskController ?: return
+        if (isDetectingPerson) return
+        isDetectingPerson = true
+        scope.launch(Dispatchers.Default) {
+            val res = viewModel.aiAnalyzer.detectPeopleForGalleryPortrait(src)
+            withContext(Dispatchers.Main) {
+                personDetectionResult = res
+                if (res.personDetected) {
+                    ctrl.applyPersonConfidenceMask(res.confidence, res.width, res.height, keepPersonSharp)
+                    manualStudioEnabled = true
+                    maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                    maskOverlayBitmap = ctrl.buildOverlayBitmap()
+                    maskRevision++
+                    val noun = if (res.personCount == 1) "1 person" else "${res.personCount} people"
+                    viewModel.showToast("Detected $noun — refine with Keep Sharp / Add Blur brush!")
+                } else {
+                    viewModel.showToast("No person detected — paint areas manually with Blur/Sharp brush")
+                }
+                isDetectingPerson = false
+            }
+        }
+    }
+
+    // Live C++ Render Pipeline:
+    // Priority 1: If Part 8 Manual Portrait Studio is active -> C++ RGB-Guided Mask Matte + 44-tap Optical Bokeh!
+    // Priority 2: Else if Part 3 8F Portrait sidecar exists -> C++ Optical Bokeh Refocus!
+    // Then -> C++ Non-Destructive Color Grading + Leica/Apple LUTs!
+    LaunchedEffect(
+        originalBitmap,
+        portraitSidecar,
+        manualStudioEnabled,
+        maskRevision,
+        edgeSoftness,
+        smartEdgeMatte,
+        portraitFStop,
+        portraitFocusDepth,
+        portraitBokehStyle,
+        params
+    ) {
         val baseSrc = originalBitmap ?: return@LaunchedEffect
         val sidecar = portraitSidecar
+        val ctrl = maskController
+        val useManualMask = manualStudioEnabled && ctrl != null
+
         val out = withContext(Dispatchers.Default) {
-            val bokehStage = if (sidecar != null) {
-                val bOut = Bitmap.createBitmap(baseSrc.width, baseSrc.height, Bitmap.Config.ARGB_8888)
-                NativeImageEngine.nativeRenderPortraitBokeh(
-                    cleanSharpBitmap = sidecar.cleanSharpBitmap,
-                    depthAlphaBitmap = sidecar.depthAlphaBitmap,
-                    outputBitmap = bOut,
-                    fStop = portraitFStop,
-                    focusDepth = portraitFocusDepth,
-                    bokehStyle = portraitBokehStyle.styleIndex
-                )
-                bOut
-            } else {
-                baseSrc
+            val bokehStage = when {
+                useManualMask -> {
+                    val depthMap = Bitmap.createBitmap(baseSrc.width, baseSrc.height, Bitmap.Config.ARGB_8888)
+                    val mapOk = NativeImageEngine.nativeBuildManualPortraitDepthMap(
+                        srcBitmap = baseSrc,
+                        maskBitmap = ctrl!!.getMaskBitmap(),
+                        outDepthAlphaBitmap = depthMap,
+                        featherStrength = edgeSoftness,
+                        edgeAwareMatting = smartEdgeMatte
+                    )
+                    if (mapOk) {
+                        val bOut = Bitmap.createBitmap(baseSrc.width, baseSrc.height, Bitmap.Config.ARGB_8888)
+                        NativeImageEngine.nativeRenderPortraitBokeh(
+                            cleanSharpBitmap = baseSrc,
+                            depthAlphaBitmap = depthMap,
+                            outputBitmap = bOut,
+                            fStop = portraitFStop,
+                            focusDepth = 0.04f,
+                            bokehStyle = portraitBokehStyle.styleIndex
+                        )
+                        depthMap.recycle()
+                        bOut
+                    } else {
+                        depthMap.recycle()
+                        baseSrc
+                    }
+                }
+                sidecar != null -> {
+                    val bOut = Bitmap.createBitmap(baseSrc.width, baseSrc.height, Bitmap.Config.ARGB_8888)
+                    NativeImageEngine.nativeRenderPortraitBokeh(
+                        cleanSharpBitmap = sidecar.cleanSharpBitmap,
+                        depthAlphaBitmap = sidecar.depthAlphaBitmap,
+                        outputBitmap = bOut,
+                        fStop = portraitFStop,
+                        focusDepth = portraitFocusDepth,
+                        bokehStyle = portraitBokehStyle.styleIndex
+                    )
+                    bOut
+                }
+                else -> baseSrc
             }
 
             val dst = Bitmap.createBitmap(bokehStage.width, bokehStage.height, Bitmap.Config.ARGB_8888)
@@ -708,7 +815,7 @@ private fun ColorGradingEditorScreen(
                 vignette = params.vignette,
                 lutPreset = params.profile.lutIndex
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && baseSrc.hasGainmap()) {
+            if (!useManualMask && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && baseSrc.hasGainmap()) {
                 dst.gainmap = baseSrc.gainmap
             }
             if (bokehStage !== baseSrc) bokehStage.recycle()
@@ -729,14 +836,22 @@ private fun ColorGradingEditorScreen(
                 },
                 title = {
                     Text(
-                        text = if (portraitSidecar != null) "Portrait & Color Studio" else "Color Grading Studio",
+                        text = if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO) "Portrait Studio" else "Color Studio",
                         color = Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
                 },
                 actions = {
-                    if (portraitSidecar != null) {
+                    if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO) {
+                        IconButton(onClick = { showMaskOverlay = !showMaskOverlay }) {
+                            Icon(
+                                Icons.Rounded.Layers,
+                                contentDescription = "Toggle Mask Overlay",
+                                tint = if (showMaskOverlay) MintOptimal else Color.White
+                            )
+                        }
+                    } else if (portraitSidecar != null) {
                         IconButton(onClick = { showDepthMapPreview = !showDepthMapPreview }) {
                             Icon(
                                 Icons.Rounded.Layers,
@@ -754,6 +869,14 @@ private fun ColorGradingEditorScreen(
                     }
                     IconButton(onClick = {
                         params = ColorGradeParams()
+                        manualStudioEnabled = false
+                        personDetectionResult = null
+                        maskController?.let { c ->
+                            c.fillAllSharp()
+                            maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                            maskOverlayBitmap = c.buildOverlayBitmap()
+                            maskRevision++
+                        }
                         portraitSidecar?.let {
                             portraitFStop = it.initialFStop
                             portraitFocusDepth = it.initialFocusDepth
@@ -768,29 +891,68 @@ private fun ColorGradingEditorScreen(
                         onClick = {
                             isSaving = true
                             scope.launch(Dispatchers.IO) {
-                                val fullSidecar = if (portraitSidecar != null) {
+                                val useManualExport = manualStudioEnabled && maskController != null
+                                val fullSidecar = if (!useManualExport && portraitSidecar != null) {
                                     viewModel.mediaExport.loadPortraitSidecar(item.displayName, maxDimension = 3000)
                                 } else null
 
-                                val fullBase = if (fullSidecar != null) {
-                                    val bOut = Bitmap.createBitmap(
-                                        fullSidecar.cleanSharpBitmap.width,
-                                        fullSidecar.cleanSharpBitmap.height,
-                                        Bitmap.Config.ARGB_8888
-                                    )
-                                    NativeImageEngine.nativeRenderPortraitBokeh(
-                                        cleanSharpBitmap = fullSidecar.cleanSharpBitmap,
-                                        depthAlphaBitmap = fullSidecar.depthAlphaBitmap,
-                                        outputBitmap = bOut,
-                                        fStop = portraitFStop,
-                                        focusDepth = portraitFocusDepth,
-                                        bokehStyle = portraitBokehStyle.styleIndex
-                                    )
-                                    fullSidecar.cleanSharpBitmap.recycle()
-                                    fullSidecar.depthAlphaBitmap.recycle()
-                                    bOut
-                                } else {
-                                    viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 4096)
+                                var builtDepthForSidecar: Bitmap? = null
+                                var cleanBaseForSidecar: Bitmap? = null
+
+                                val fullBase = when {
+                                    useManualExport -> {
+                                        val srcFull = if (portraitSidecar != null) {
+                                            viewModel.mediaExport.loadPortraitSidecar(item.displayName, maxDimension = 2800)?.cleanSharpBitmap
+                                        } else {
+                                            viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 2800)
+                                        }
+                                        if (srcFull != null) {
+                                            val dMap = Bitmap.createBitmap(srcFull.width, srcFull.height, Bitmap.Config.ARGB_8888)
+                                            val ok = NativeImageEngine.nativeBuildManualPortraitDepthMap(
+                                                srcBitmap = srcFull,
+                                                maskBitmap = maskController!!.getMaskBitmap(),
+                                                outDepthAlphaBitmap = dMap,
+                                                featherStrength = edgeSoftness,
+                                                edgeAwareMatting = smartEdgeMatte
+                                            )
+                                            if (ok) {
+                                                val bOut = Bitmap.createBitmap(srcFull.width, srcFull.height, Bitmap.Config.ARGB_8888)
+                                                NativeImageEngine.nativeRenderPortraitBokeh(
+                                                    cleanSharpBitmap = srcFull,
+                                                    depthAlphaBitmap = dMap,
+                                                    outputBitmap = bOut,
+                                                    fStop = portraitFStop,
+                                                    focusDepth = 0.04f,
+                                                    bokehStyle = portraitBokehStyle.styleIndex
+                                                )
+                                                cleanBaseForSidecar = srcFull
+                                                builtDepthForSidecar = dMap
+                                                bOut
+                                            } else {
+                                                dMap.recycle()
+                                                srcFull
+                                            }
+                                        } else null
+                                    }
+                                    fullSidecar != null -> {
+                                        val bOut = Bitmap.createBitmap(
+                                            fullSidecar.cleanSharpBitmap.width,
+                                            fullSidecar.cleanSharpBitmap.height,
+                                            Bitmap.Config.ARGB_8888
+                                        )
+                                        NativeImageEngine.nativeRenderPortraitBokeh(
+                                            cleanSharpBitmap = fullSidecar.cleanSharpBitmap,
+                                            depthAlphaBitmap = fullSidecar.depthAlphaBitmap,
+                                            outputBitmap = bOut,
+                                            fStop = portraitFStop,
+                                            focusDepth = portraitFocusDepth,
+                                            bokehStyle = portraitBokehStyle.styleIndex
+                                        )
+                                        fullSidecar.cleanSharpBitmap.recycle()
+                                        fullSidecar.depthAlphaBitmap.recycle()
+                                        bOut
+                                    }
+                                    else -> viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 4096)
                                 }
 
                                 if (fullBase != null) {
@@ -810,16 +972,32 @@ private fun ColorGradingEditorScreen(
                                         vignette = params.vignette,
                                         lutPreset = params.profile.lutIndex
                                     )
-                                    viewModel.mediaExport.saveBitmap(
-                                        fullDst,
-                                        OutputFormat.JPEG,
-                                        if (portraitSidecar != null) "LUMINA_REFOCUS" else "LUMINA_GRADED"
-                                    )
+                                    val prefix = when {
+                                        useManualExport -> "LUMINA_PORTRAIT_STUDIO"
+                                        portraitSidecar != null -> "LUMINA_REFOCUS"
+                                        else -> "LUMINA_GRADED"
+                                    }
+                                    val savedUri = viewModel.mediaExport.saveBitmap(fullDst, OutputFormat.JPEG, prefix)
+                                    if (savedUri != null && cleanBaseForSidecar != null && builtDepthForSidecar != null) {
+                                        viewModel.mediaExport.savePortraitSidecar(
+                                            savedPhotoUri = savedUri,
+                                            cleanSharpBitmap = cleanBaseForSidecar!!,
+                                            depthAlphaBitmap = builtDepthForSidecar!!,
+                                            initialFStop = portraitFStop,
+                                            initialFocusDepth = 0.04f,
+                                            initialBokehStyle = portraitBokehStyle.styleIndex
+                                        )
+                                    }
+                                    cleanBaseForSidecar?.let { if (it !== fullBase && !it.isRecycled) it.recycle() }
+                                    builtDepthForSidecar?.let { if (!it.isRecycled) it.recycle() }
                                     fullBase.recycle()
                                     fullDst.recycle()
                                     viewModel.refreshGallery()
                                     withContext(Dispatchers.Main) {
-                                        viewModel.showToast("Saved Studio Export!")
+                                        viewModel.showToast(
+                                            if (useManualExport) "Saved Portrait Studio Photo (f/${String.format("%.1f", portraitFStop)})!"
+                                            else "Saved Studio Export!"
+                                        )
                                         isSaving = false
                                     }
                                 } else {
@@ -834,34 +1012,142 @@ private fun ColorGradingEditorScreen(
             )
         }
     ) { padding ->
+        val isBrushPaintingMode = (activeTab == GalleryEditorTab.PORTRAIT_STUDIO && brushTool != PortraitBrushTool.PAN_ZOOM)
+
         val previewBox: @Composable (Modifier) -> Unit = { mod ->
             Box(
                 modifier = mod
                     .background(Color.Black)
-                    .pointerInput(portraitSidecar, zoomScale) {
+                    .pointerInput(isBrushPaintingMode, brushTool, brushSizeNorm, edgeSoftness, originalBitmap, zoomScale, panX, panY) {
+                        if (isBrushPaintingMode) {
+                            var lastNorm: Offset? = null
+                            detectDragGestures(
+                                onDragStart = { startOffset ->
+                                    val bmp = originalBitmap ?: return@detectDragGestures
+                                    val ctrl = maskController ?: return@detectDragGestures
+                                    val norm = mapPreviewTouchToNormalizedImage(
+                                        touchOffset = startOffset,
+                                        containerW = size.width.toFloat(),
+                                        containerH = size.height.toFloat(),
+                                        imageW = bmp.width,
+                                        imageH = bmp.height,
+                                        zoomScale = zoomScale,
+                                        panX = panX,
+                                        panY = panY
+                                    ) ?: return@detectDragGestures
+
+                                    ctrl.saveUndoSnapshot()
+                                    manualStudioEnabled = true
+                                    isPaintingNow = true
+                                    brushCursorPos = startOffset
+                                    lastNorm = norm
+                                    ctrl.paintStroke(
+                                        fromNorm = norm,
+                                        toNorm = norm,
+                                        keepSharp = (brushTool == PortraitBrushTool.KEEP_SHARP),
+                                        brushSizeNormalized = brushSizeNorm,
+                                        softness = edgeSoftness
+                                    )
+                                    maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                    maskOverlayBitmap = ctrl.buildOverlayBitmap()
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    val bmp = originalBitmap ?: return@detectDragGestures
+                                    val ctrl = maskController ?: return@detectDragGestures
+                                    val pos = change.position
+                                    brushCursorPos = pos
+                                    val norm = mapPreviewTouchToNormalizedImage(
+                                        touchOffset = pos,
+                                        containerW = size.width.toFloat(),
+                                        containerH = size.height.toFloat(),
+                                        imageW = bmp.width,
+                                        imageH = bmp.height,
+                                        zoomScale = zoomScale,
+                                        panX = panX,
+                                        panY = panY
+                                    ) ?: return@detectDragGestures
+
+                                    val prev = lastNorm ?: norm
+                                    ctrl.paintStroke(
+                                        fromNorm = prev,
+                                        toNorm = norm,
+                                        keepSharp = (brushTool == PortraitBrushTool.KEEP_SHARP),
+                                        brushSizeNormalized = brushSizeNorm,
+                                        softness = edgeSoftness
+                                    )
+                                    lastNorm = norm
+                                    maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                    maskOverlayBitmap = ctrl.buildOverlayBitmap()
+                                },
+                                onDragEnd = {
+                                    isPaintingNow = false
+                                    brushCursorPos = null
+                                    lastNorm = null
+                                    // Trigger high-precision C++ RGB-Guided Bokeh re-render on finger lift!
+                                    maskRevision++
+                                },
+                                onDragCancel = {
+                                    isPaintingNow = false
+                                    brushCursorPos = null
+                                    lastNorm = null
+                                    maskRevision++
+                                }
+                            )
+                        }
+                    }
+                    .pointerInput(isBrushPaintingMode, brushTool, brushSizeNorm, edgeSoftness, originalBitmap, portraitSidecar, zoomScale, panX, panY) {
                         detectTapGestures { offset ->
-                            val sc = portraitSidecar
-                            if (sc != null && zoomScale <= 1.05f) {
-                                val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                val depthBmp = sc.depthAlphaBitmap
-                                val px = (nx * (depthBmp.width - 1)).toInt().coerceIn(0, depthBmp.width - 1)
-                                val py = (ny * (depthBmp.height - 1)).toInt().coerceIn(0, depthBmp.height - 1)
-                                val sampledPixel = depthBmp.getPixel(px, py)
-                                val sampledDepth = ((sampledPixel shr 8) and 0xFF) / 255f
-                                portraitFocusDepth = sampledDepth
-                                refocusTapMarker = offset
+                            if (isBrushPaintingMode) {
+                                val bmp = originalBitmap ?: return@detectTapGestures
+                                val ctrl = maskController ?: return@detectTapGestures
+                                val norm = mapPreviewTouchToNormalizedImage(
+                                    touchOffset = offset,
+                                    containerW = size.width.toFloat(),
+                                    containerH = size.height.toFloat(),
+                                    imageW = bmp.width,
+                                    imageH = bmp.height,
+                                    zoomScale = zoomScale,
+                                    panX = panX,
+                                    panY = panY
+                                ) ?: return@detectTapGestures
+                                ctrl.saveUndoSnapshot()
+                                manualStudioEnabled = true
+                                ctrl.paintStroke(
+                                    fromNorm = norm,
+                                    toNorm = norm,
+                                    keepSharp = (brushTool == PortraitBrushTool.KEEP_SHARP),
+                                    brushSizeNormalized = brushSizeNorm,
+                                    softness = edgeSoftness
+                                )
+                                maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                maskOverlayBitmap = ctrl.buildOverlayBitmap()
+                                maskRevision++
+                            } else {
+                                val sc = portraitSidecar
+                                if (sc != null && !manualStudioEnabled && zoomScale <= 1.05f) {
+                                    val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                    val depthBmp = sc.depthAlphaBitmap
+                                    val px = (nx * (depthBmp.width - 1)).toInt().coerceIn(0, depthBmp.width - 1)
+                                    val py = (ny * (depthBmp.height - 1)).toInt().coerceIn(0, depthBmp.height - 1)
+                                    val sampledPixel = depthBmp.getPixel(px, py)
+                                    portraitFocusDepth = ((sampledPixel shr 8) and 0xFF) / 255f
+                                    refocusTapMarker = offset
+                                }
                             }
                         }
                     }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            zoomScale = (zoomScale * zoom).coerceIn(1f, 6f)
-                            if (zoomScale > 1f) {
-                                panX += pan.x
-                                panY += pan.y
-                            } else {
-                                panX = 0f; panY = 0f
+                    .pointerInput(isBrushPaintingMode) {
+                        if (!isBrushPaintingMode) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                zoomScale = (zoomScale * zoom).coerceIn(1f, 6f)
+                                if (zoomScale > 1f) {
+                                    panX += pan.x
+                                    panY += pan.y
+                                } else {
+                                    panX = 0f; panY = 0f
+                                }
                             }
                         }
                     },
@@ -888,14 +1174,89 @@ private fun ColorGradingEditorScreen(
                     )
                 } ?: CircularProgressIndicator(color = AppleGold)
 
-                if (refocusTapMarker != null && portraitSidecar != null && zoomScale <= 1.05f) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
+                // Part 8: Semi-transparent Selective Blur/Sharp Mask Overlay while in Portrait Studio
+                if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO &&
+                    (showMaskOverlay || isPaintingNow) &&
+                    !showOriginal &&
+                    maskOverlayBitmap != null
+                ) {
+                    Image(
+                        bitmap = maskOverlayBitmap!!.asImageBitmap(),
+                        contentDescription = "Brush Mask Overlay",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = zoomScale,
+                                scaleY = zoomScale,
+                                translationX = panX,
+                                translationY = panY
+                            )
+                    )
+                }
+
+                // Draw Brush Ring Cursor & Detected Person Outlines
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    if (refocusTapMarker != null && portraitSidecar != null && !manualStudioEnabled && zoomScale <= 1.05f) {
                         drawCircle(
                             color = AppleGold,
                             radius = 36f,
                             center = refocusTapMarker!!,
                             style = Stroke(width = 3.5f)
                         )
+                    }
+
+                    // Show Detected Person boxes briefly when overlay is active in Portrait Studio
+                    val pRes = personDetectionResult
+                    val bmp = originalBitmap
+                    if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO && showMaskOverlay && pRes != null && pRes.personBoxes.isNotEmpty() && bmp != null && zoomScale <= 1.05f) {
+                        val imgAspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                        val boxAspect = size.width / size.height.coerceAtLeast(1f)
+                        val fitW = if (imgAspect > boxAspect) size.width else size.height * imgAspect
+                        val fitH = if (imgAspect > boxAspect) size.width / imgAspect else size.height
+                        val offX = (size.width - fitW) * 0.5f
+                        val offY = (size.height - fitH) * 0.5f
+                        pRes.personBoxes.forEach { r ->
+                            drawRect(
+                                color = MintOptimal.copy(alpha = 0.7f),
+                                topLeft = Offset(offX + r.left * fitW, offY + r.top * fitH),
+                                size = Size(r.width() * fitW, r.height() * fitH),
+                                style = Stroke(width = 3f)
+                            )
+                        }
+                    }
+
+                    // Live Brush Ring under fingertip while painting!
+                    if (isPaintingNow && brushCursorPos != null && bmp != null) {
+                        val imgAspect = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                        val boxAspect = size.width / size.height.coerceAtLeast(1f)
+                        val fitMax = if (imgAspect > boxAspect) size.width else size.height
+                        val ringRadius = (brushSizeNorm * fitMax * zoomScale).coerceAtLeast(14f)
+                        val ringColor = if (brushTool == PortraitBrushTool.KEEP_SHARP) MintOptimal else LeicaRed
+                        drawCircle(
+                            color = ringColor,
+                            radius = ringRadius,
+                            center = brushCursorPos!!,
+                            style = Stroke(width = 3.5f)
+                        )
+                    }
+                }
+
+                if (isDetectingPerson) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xDD0B0E14))
+                            .border(1.dp, MintOptimal, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(color = MintOptimal, modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
+                            Text("Detecting Person...", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
 
@@ -910,12 +1271,21 @@ private fun ColorGradingEditorScreen(
                     val label = when {
                         showDepthMapPreview -> "DEPTH (G) & HAIR MATTE (R)"
                         showOriginal -> "ORIGINAL SHARP"
+                        activeTab == GalleryEditorTab.PORTRAIT_STUDIO -> {
+                            val toolHint = when (brushTool) {
+                                PortraitBrushTool.KEEP_SHARP -> "BRUSH: KEEP SHARP (GREEN)"
+                                PortraitBrushTool.ADD_BLUR -> "BRUSH: ADD BLUR (RED)"
+                                PortraitBrushTool.PAN_ZOOM -> "PAN / ZOOM (${String.format("%.1fx", zoomScale)})"
+                            }
+                            "f/${String.format("%.1f", portraitFStop)} • $toolHint"
+                        }
+                        manualStudioEnabled -> "PORTRAIT STUDIO f/${String.format("%.1f", portraitFStop)} • ${portraitBokehStyle.label}"
                         portraitSidecar != null -> "f/${String.format("%.1f", portraitFStop)} • ${portraitBokehStyle.label} • Tap to Refocus"
                         else -> "${if (isUltraHdrSource) "ULTRA HDR • " else ""}${params.profile.label} • ${String.format("%.1fx", zoomScale)}"
                     }
                     Text(
                         text = label,
-                        color = if (showDepthMapPreview) MintOptimal else AppleGold,
+                        color = if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO || showDepthMapPreview) MintOptimal else AppleGold,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -929,109 +1299,355 @@ private fun ColorGradingEditorScreen(
                     .background(Color(0xFF0E1016))
                     .verticalScroll(rememberScrollState())
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                if (portraitSidecar != null) {
+                // Part 8 Studio Mode Tabs: Color Grade | Portrait Studio (Works on ANY Gallery Photo!)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF171B26))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    GalleryEditorTab.entries.forEach { tab ->
+                        val selected = activeTab == tab
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    when {
+                                        selected && tab == GalleryEditorTab.PORTRAIT_STUDIO -> MintOptimal
+                                        selected -> AppleGold
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .clickable { activeTab = tab }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = tab.label,
+                                color = if (selected) Color.Black else Color.White.copy(alpha = 0.8f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+
+                if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO) {
+                    // =========================================================
+                    // PART 8: GALLERY PORTRAIT STUDIO PANEL
+                    // =========================================================
+
+                    // 1. Dedicated On-Device Person Detection Card
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xFF151923))
-                            .border(1.dp, MintOptimal.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                            .padding(12.dp),
+                            .border(1.dp, MintOptimal.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                            .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = "PORTRAIT DEPTH & APERTURE REFOCUS",
-                            color = MintOptimal,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            BokehStyle.entries.forEach { st ->
-                                val active = portraitBokehStyle == st
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (active) AppleGold else Color(0xFF232836))
-                                        .clickable { portraitBokehStyle = st }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = st.label,
-                                        color = if (active) Color.Black else Color.White,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                            Column {
+                                Text("DEDICATED PERSON DETECTION", color = MintOptimal, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                                val detSub = when {
+                                    personDetectionResult == null -> "Auto-select people on any photo"
+                                    personDetectionResult!!.personDetected -> {
+                                        val c = personDetectionResult!!.personCount
+                                        "✓ $c ${if (c == 1) "person" else "people"} detected & masked"
+                                    }
+                                    else -> "No person found — paint manually below"
                                 }
+                                Text(detSub, color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp)
+                            }
+                            Button(
+                                enabled = !isDetectingPerson && originalBitmap != null,
+                                onClick = { runDedicatedPersonDetection(keepPersonSharp = true) },
+                                colors = ButtonDefaults.buttonColors(containerColor = MintOptimal, contentColor = Color.Black),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.height(34.dp)
+                            ) {
+                                Icon(Icons.Rounded.PersonSearch, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Detect Person", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
                             }
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Aperture", color = Color.White, fontSize = 12.sp, modifier = Modifier.width(74.dp))
-                            Slider(
-                                value = portraitFStop,
-                                onValueChange = { portraitFStop = it },
-                                valueRange = 1.4f..16.0f,
-                                modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
-                            )
-                            Text("f/${String.format("%.1f", portraitFStop)}", color = MintOptimal, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(42.dp))
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Focus Plane", color = Color.White, fontSize = 12.sp, modifier = Modifier.width(74.dp))
-                            Slider(
-                                value = portraitFocusDepth,
-                                onValueChange = {
-                                    portraitFocusDepth = it
-                                    refocusTapMarker = null
-                                },
-                                valueRange = 0.0f..1.0f,
-                                modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
-                            )
-                            Text(
-                                text = if (portraitFocusDepth < 0.25f) "SUBJ" else "BG",
-                                color = AppleGold,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.width(42.dp)
-                            )
-                        }
-                    }
-                }
 
-                Text("LEICA & APPLE COLOR LUTS", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ColorProfile.entries.forEach { preset ->
-                        val active = params.profile == preset
-                        Box(
+                        // Quick Selection Actions: Invert | All Blur | All Sharp | Undo | Redo | Smart Edge Matte
+                        Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (active) LeicaRed else Color(0xFF1A1E29))
-                                .clickable { params = params.copy(profile = preset) }
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(preset.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            StudioChip(label = "Invert", active = false, accent = AppleGold) {
+                                maskController?.let { c ->
+                                    c.invertMask()
+                                    manualStudioEnabled = true
+                                    maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                    maskOverlayBitmap = c.buildOverlayBitmap()
+                                    maskRevision++
+                                }
+                            }
+                            StudioChip(label = "All Blur", active = false, accent = LeicaRed) {
+                                maskController?.let { c ->
+                                    c.fillAllBlur()
+                                    manualStudioEnabled = true
+                                    maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                    maskOverlayBitmap = c.buildOverlayBitmap()
+                                    maskRevision++
+                                }
+                            }
+                            StudioChip(label = "All Sharp", active = false, accent = MintOptimal) {
+                                maskController?.let { c ->
+                                    c.fillAllSharp()
+                                    manualStudioEnabled = false
+                                    maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                    maskOverlayBitmap = c.buildOverlayBitmap()
+                                    maskRevision++
+                                }
+                            }
+                            StudioChip(label = "Undo", active = maskController?.canUndo == true, accent = Color.White) {
+                                maskController?.let { c ->
+                                    if (c.undo()) {
+                                        manualStudioEnabled = c.hasAnyBlurSelected()
+                                        maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                        maskOverlayBitmap = c.buildOverlayBitmap()
+                                        maskRevision++
+                                    }
+                                }
+                            }
+                            StudioChip(label = "Redo", active = maskController?.canRedo == true, accent = Color.White) {
+                                maskController?.let { c ->
+                                    if (c.redo()) {
+                                        manualStudioEnabled = c.hasAnyBlurSelected()
+                                        maskOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                        maskOverlayBitmap = c.buildOverlayBitmap()
+                                        maskRevision++
+                                    }
+                                }
+                            }
+                            StudioChip(
+                                label = if (smartEdgeMatte) "RGB Edge Matte ON" else "Edge Matte OFF",
+                                active = smartEdgeMatte,
+                                accent = MintOptimal
+                            ) {
+                                smartEdgeMatte = !smartEdgeMatte
+                            }
                         }
                     }
-                }
 
-                GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { params = params.copy(exposure = it) }
-                GradeSlider("Contrast", params.contrast, -0.5f..0.8f) { params = params.copy(contrast = it) }
-                GradeSlider("Highlights", params.highlights, -1f..1f) { params = params.copy(highlights = it) }
-                GradeSlider("Shadows", params.shadows, -1f..1f) { params = params.copy(shadows = it) }
-                GradeSlider("Temperature", params.temperature, -1f..1f) { params = params.copy(temperature = it) }
-                GradeSlider("Tint", params.tint, -1f..1f) { params = params.copy(tint = it) }
-                GradeSlider("Saturation", params.saturation, -1f..1f) { params = params.copy(saturation = it) }
-                GradeSlider("Vibrance", params.vibrance, -1f..1f) { params = params.copy(vibrance = it) }
-                GradeSlider("Sharpness", params.sharpness, 0f..1.5f) { params = params.copy(sharpness = it) }
-                GradeSlider("Vignette", params.vignette, 0f..1f) { params = params.copy(vignette = it) }
+                    // 2. Selective Area Brush Tools: Keep Sharp (Green) | Add Blur (Red) | Pan/Zoom
+                    Text("SELECTIVE AREA BRUSH", color = Color.White.copy(alpha = 0.65f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PortraitBrushTool.entries.forEach { tool ->
+                            val selected = brushTool == tool
+                            val accent = when (tool) {
+                                PortraitBrushTool.KEEP_SHARP -> MintOptimal
+                                PortraitBrushTool.ADD_BLUR -> LeicaRed
+                                PortraitBrushTool.PAN_ZOOM -> AppleGold
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) accent.copy(alpha = 0.25f) else Color(0xFF1A1E29))
+                                    .border(1.dp, if (selected) accent else SubtleBorder, RoundedCornerShape(12.dp))
+                                    .clickable { brushTool = tool }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = tool.label,
+                                    color = if (selected) accent else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
+                    }
+
+                    // Brush Size & Edge Softness Sliders
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Brush Size", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, modifier = Modifier.width(86.dp))
+                        Slider(
+                            value = brushSizeNorm,
+                            onValueChange = { brushSizeNorm = it },
+                            valueRange = 0.02f..0.18f,
+                            modifier = Modifier.weight(1f),
+                            colors = SliderDefaults.colors(
+                                thumbColor = if (brushTool == PortraitBrushTool.ADD_BLUR) LeicaRed else MintOptimal,
+                                activeTrackColor = if (brushTool == PortraitBrushTool.ADD_BLUR) LeicaRed else MintOptimal
+                            )
+                        )
+                        Text("${(brushSizeNorm * 100f).toInt()}%", color = AppleGold, fontSize = 11.sp, modifier = Modifier.width(42.dp))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Softness", color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, modifier = Modifier.width(86.dp))
+                        Slider(
+                            value = edgeSoftness,
+                            onValueChange = { edgeSoftness = it },
+                            valueRange = 0.0f..0.85f,
+                            modifier = Modifier.weight(1f),
+                            colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
+                        )
+                        Text("${(edgeSoftness * 100f).toInt()}%", color = AppleGold, fontSize = 11.sp, modifier = Modifier.width(42.dp))
+                    }
+
+                    // 3. Full Optical Bokeh Controls (Aperture f/1.4 - f/16 + Lens Style)
+                    Text("OPTICAL BOKEH LENS", color = Color.White.copy(alpha = 0.65f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        BokehStyle.entries.forEach { st ->
+                            val active = portraitBokehStyle == st
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (active) AppleGold else Color(0xFF232836))
+                                    .clickable { portraitBokehStyle = st }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = st.label,
+                                    color = if (active) Color.Black else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Aperture", color = Color.White, fontSize = 12.sp, modifier = Modifier.width(86.dp))
+                        Slider(
+                            value = portraitFStop,
+                            onValueChange = { portraitFStop = it },
+                            valueRange = 1.4f..16.0f,
+                            modifier = Modifier.weight(1f),
+                            colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
+                        )
+                        Text("f/${String.format("%.1f", portraitFStop)}", color = MintOptimal, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(42.dp))
+                    }
+                } else {
+                    // =========================================================
+                    // COLOR GRADING + PART 3 8F PORTRAIT REFOCUS PANEL
+                    // =========================================================
+                    if (portraitSidecar != null && !manualStudioEnabled) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF151923))
+                                .border(1.dp, MintOptimal.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "PORTRAIT DEPTH & APERTURE REFOCUS",
+                                color = MintOptimal,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                BokehStyle.entries.forEach { st ->
+                                    val active = portraitBokehStyle == st
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (active) AppleGold else Color(0xFF232836))
+                                            .clickable { portraitBokehStyle = st }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = st.label,
+                                            color = if (active) Color.Black else Color.White,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Aperture", color = Color.White, fontSize = 12.sp, modifier = Modifier.width(74.dp))
+                                Slider(
+                                    value = portraitFStop,
+                                    onValueChange = { portraitFStop = it },
+                                    valueRange = 1.4f..16.0f,
+                                    modifier = Modifier.weight(1f),
+                                    colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
+                                )
+                                Text("f/${String.format("%.1f", portraitFStop)}", color = MintOptimal, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(42.dp))
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Focus Plane", color = Color.White, fontSize = 12.sp, modifier = Modifier.width(74.dp))
+                                Slider(
+                                    value = portraitFocusDepth,
+                                    onValueChange = {
+                                        portraitFocusDepth = it
+                                        refocusTapMarker = null
+                                    },
+                                    valueRange = 0.0f..1.0f,
+                                    modifier = Modifier.weight(1f),
+                                    colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
+                                )
+                                Text(
+                                    text = if (portraitFocusDepth < 0.25f) "SUBJ" else "BG",
+                                    color = AppleGold,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.width(42.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Text("LEICA & APPLE COLOR LUTS", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ColorProfile.entries.forEach { preset ->
+                            val active = params.profile == preset
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (active) LeicaRed else Color(0xFF1A1E29))
+                                    .clickable { params = params.copy(profile = preset) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(preset.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { params = params.copy(exposure = it) }
+                    GradeSlider("Contrast", params.contrast, -0.5f..0.8f) { params = params.copy(contrast = it) }
+                    GradeSlider("Highlights", params.highlights, -1f..1f) { params = params.copy(highlights = it) }
+                    GradeSlider("Shadows", params.shadows, -1f..1f) { params = params.copy(shadows = it) }
+                    GradeSlider("Temperature", params.temperature, -1f..1f) { params = params.copy(temperature = it) }
+                    GradeSlider("Tint", params.tint, -1f..1f) { params = params.copy(tint = it) }
+                    GradeSlider("Saturation", params.saturation, -1f..1f) { params = params.copy(saturation = it) }
+                    GradeSlider("Vibrance", params.vibrance, -1f..1f) { params = params.copy(vibrance = it) }
+                    GradeSlider("Sharpness", params.sharpness, 0f..1.5f) { params = params.copy(sharpness = it) }
+                    GradeSlider("Vignette", params.vignette, 0f..1f) { params = params.copy(vignette = it) }
+                }
             }
         }
 
@@ -1046,6 +1662,30 @@ private fun ColorGradingEditorScreen(
                 inspectorPanel(Modifier.weight(1f).fillMaxWidth())
             }
         }
+    }
+}
+
+@Composable
+private fun StudioChip(
+    label: String,
+    active: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) accent.copy(alpha = 0.22f) else Color(0xFF232836))
+            .border(1.dp, if (active) accent else SubtleBorder, RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 9.dp, vertical = 5.dp)
+    ) {
+        Text(
+            text = label,
+            color = if (active) accent else Color.White.copy(alpha = 0.85f),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 

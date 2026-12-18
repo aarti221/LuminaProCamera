@@ -1,22 +1,16 @@
-# Lumina Pro Camera v8 (Parts 1–7 — Video LUT Gallery Studio, Volume Shutter, RAW+JPEG Dual Capture & Signed Release CI)
+# Lumina Pro Camera v9 (Parts 1–8 — Gallery Portrait Studio with Selective Blur/Sharp Brush & Dedicated Person Detection)
 
 Native Android Camera2 + OpenGL ES 3.0 + Kotlin Jetpack Compose + C++17 NDK computational camera app inspired by Apple iOS & Xiaomi Leica.
 
-## What's New in Part 7 (`v8`)
-- **Unified Photo + Video Gallery (`All` / `Photos` / `Videos`) & Live GPU Video LUT Studio (`ProGpuVideoPlayerView.kt`):**
-  - Loads both captured photos and Cinematic Log / 10-Bit HLG10 `.mp4` videos sorted chronologically with hardware video thumbnails and duration badges.
-  - Plays videos directly inside a zero-copy **OpenGL ES 3.0 GPU Shader Player** with live **Log-to-Rec.709 conversion**, all **6 Leica & Apple LUTs**, **9 live color grading sliders** (Exposure, Contrast, Highlights, Shadows, Temperature, Tint, Saturation, Vibrance, Vignette), timeline scrubbing, mute/unmute, Before/After compare, non-destructive Video Look sidecar saving, and **Grab Graded Still Frame** export.
-- **Physical Volume-Button Shutter (`MainActivity.kt`):**
-  - Press **Volume Up** or **Volume Down** on your phone to fire the camera shutter or start/stop video recording with tactile haptic feedback (automatically yields back to audio volume when watching videos in the Gallery).
-- **Simultaneous RAW + JPEG Dual Capture (`RAW+JPG`):**
-  - Cycle the top format pill (`JPEG` -> `HEIC` -> `RAW` -> **`RAW+JPG`**) to capture a true 12-bit `.dng` and a color-profiled full-resolution `.jpg` from the **exact same single Camera2 sensor exposure**.
-- **Automated Signed Release APK GitHub Actions Workflow (`.github/workflows/build-android.yml`):**
-  - Builds a fast, directly installable **Signed Release APK** (`LuminaProCamera-release-signed-apk`) verified with `apksigner` on every push!
-  - Uses your persistent GitHub Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) when set, or automatically generates an ephemeral signing key in CI so you can install the optimized Release build immediately without setup friction.
-
-## Optional: Add Persistent Signing Secrets for Seamless Updates
-To update your installed Release APK over time without uninstalling, generate a keystore once and add these 4 GitHub Repository Secrets (**Settings -> Secrets and variables -> Actions**):
-1. `ANDROID_KEYSTORE_BASE64` — output of `base64 -w 0 lumina-release.jks`
-2. `ANDROID_KEYSTORE_PASSWORD` — your keystore password
-3. `ANDROID_KEY_ALIAS` — your key alias (e.g. `luminapro`)
-4. `ANDROID_KEY_PASSWORD` — your key password
+## What's New in Part 8 (`v9`)
+- **Gallery Portrait Studio (Works on ANY Gallery Photo):**
+  - Open any regular, imported, or captured photo in the Gallery and switch to the **`Portrait Studio`** tab.
+- **Dedicated On-Device Person Detection (`AiVisionAnalyzer.kt`):**
+  - Tap **`Detect Person`** to run on-device ML Kit full-body person segmentation + high-accuracy face/person detection directly on the photo, automatically keeping detected people razor-sharp while blurring the background (with person count feedback, bounding box preview, and one-tap **`Invert`**).
+- **Selective Area Brush (`PortraitMaskStudioController.kt`):**
+  - Paint directly on the photo with **`Keep Sharp`** (green overlay) or **`Add Blur`** (red overlay) brushes, or switch to **`Pan / Zoom`** to zoom up to 6x for precision hair/edge touch-ups.
+  - Includes **Brush Size**, **Edge Softness**, toggleable **Mask Overlay**, **All Blur / All Sharp**, **16-step Undo / Redo**, and live fingertip brush ring cursor.
+- **C++17 RGB Color-Guided Edge Matting + 44-Tap Optical Bokeh (`nativeBuildManualPortraitDepthMap`):**
+  - Automatically snaps both person-detected and hand-painted masks to real hair strands and object boundaries using our 3-channel RGB Guided Filter (`RGB Edge Matte ON`).
+  - Pairs with full **`f/1.4–f/16`** aperture and lens styles (**Natural Optical**, **Leica Noctilux**, **Creamy Studio**) and saves a full-resolution Portrait export + refocusable depth sidecar.
+- Includes all **Parts 1–7 (`v2`–`v8`)** features and the **Signed Release APK** GitHub Actions workflow.

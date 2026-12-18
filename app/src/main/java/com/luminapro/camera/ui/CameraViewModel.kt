@@ -39,7 +39,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     val cameraController = ProCamera2Controller(application)
     val mediaExport = MediaExportManager(application)
-    private val aiAnalyzer = AiVisionAnalyzer()
+    val aiAnalyzer = AiVisionAnalyzer()
 
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()

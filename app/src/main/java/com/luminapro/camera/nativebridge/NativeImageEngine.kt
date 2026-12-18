@@ -98,6 +98,15 @@ object NativeImageEngine {
         bokehStyle: Int
     ): Boolean
 
+    // Part 8: Gallery Portrait Studio (Converts painted + person-detected mask into RGB-Guided Hair Alpha + Depth Map)
+    external fun nativeBuildManualPortraitDepthMap(
+        srcBitmap: Bitmap,
+        maskBitmap: Bitmap,
+        outDepthAlphaBitmap: Bitmap,
+        featherStrength: Float = 0.25f,
+        edgeAwareMatting: Boolean = true
+    ): Boolean
+
     // Legacy compatibility wrappers
     external fun nativeSuperResolveBurst(
         inputBitmaps: Array<Bitmap>,

@@ -59,6 +59,17 @@ enum class GalleryMediaFilter(val label: String) {
     VIDEOS("Videos")
 }
 
+enum class GalleryEditorTab(val label: String) {
+    COLOR("Color Grade"),
+    PORTRAIT_STUDIO("Portrait Studio")
+}
+
+enum class PortraitBrushTool(val label: String) {
+    KEEP_SHARP("Keep Sharp"),
+    ADD_BLUR("Add Blur"),
+    PAN_ZOOM("Pan / Zoom")
+}
+
 enum class ColorProfile(val label: String, val lutIndex: Int) {
     APPLE_NATURAL("Apple Natural", 0),
     LEICA_VIBRANT("Leica Vibrant", 1),

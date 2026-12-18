@@ -436,7 +436,7 @@ class MediaExportManager(private val context: Context) {
     }
 
     private fun sidecarKeyFromName(displayName: String): String {
-        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_\-]"), "_")
     }
 
     fun getDisplayNameForUri(uri: Uri): String? {
