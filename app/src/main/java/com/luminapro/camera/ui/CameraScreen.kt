@@ -558,6 +558,14 @@ fun CameraScreen(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    if (state.processingSubtitle.isNotEmpty()) {
+                        Text(
+                            text = state.processingSubtitle,
+                            color = AppleGold,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                     LinearProgressIndicator(
                         progress = { state.processingProgress },
                         modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
@@ -594,15 +602,40 @@ fun CameraScreen(
         ) {
             when (state.mode) {
                 CaptureMode.SUPER_RES_8K -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("BURST FRAMES:", color = Color.White.copy(alpha = 0.7f), fontSize = 11.sp)
-                        listOf(8, 12, 20).forEach { count ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val caps = state.capabilities
+                        val sensorInfo = if (state.useMaxSensorArea) {
+                            "FULL SENSOR ${String.format("%.0f", caps.maxSensorMegapixels)}MP (${caps.maxSensorWidth}×${caps.maxSensorHeight})"
+                        } else {
+                            "STD SENSOR ${String.format("%.0f", caps.standardMegapixels)}MP → SUPER-RES"
+                        }
+                        Text(
+                            text = sensorInfo,
+                            color = AppleGold.copy(alpha = 0.9f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             PillToggle(
-                                label = "${count}F 8K",
-                                active = state.superResFrameCount == count,
-                                accent = AppleGold,
-                                onClick = { viewModel.setSuperResFrames(count) }
+                                label = if (state.hdrBracketingEnabled) "HDR ±2EV ON" else "HDR OFF",
+                                active = state.hdrBracketingEnabled,
+                                accent = MintOptimal,
+                                onClick = { viewModel.toggleHdrBracketing() }
                             )
+                            listOf(8, 12, 20).forEach { count ->
+                                PillToggle(
+                                    label = "${count}F",
+                                    active = state.superResFrameCount == count,
+                                    accent = AppleGold,
+                                    onClick = { viewModel.setSuperResFrames(count) }
+                                )
+                            }
                         }
                     }
                 }

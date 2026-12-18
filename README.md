@@ -1,13 +1,17 @@
-# Lumina Pro Camera v2 (Part 1 — Pro Hardware Focus & Exposure Engine)
+# Lumina Pro Camera v3 (Part 2 — Full-Sensor 50MP/64MP/108MP Multi-Exposure HDR + Super-Resolution)
 
-Native Android Camera2 + Kotlin Jetpack Compose + C++17 NDK camera app inspired by Apple iOS & Xiaomi Leica.
+Native Android Camera2 + Kotlin Jetpack Compose + C++17 NDK computational camera app inspired by Apple iOS & Xiaomi Leica.
 
-## What's New in Part 1 (`v2`)
-- **True Hardware Tap-to-Focus & Spot Metering:** Accurately maps screen taps through sensor orientation (90°/270°/mirroring) into Camera2 `SENSOR_INFO_ACTIVE_ARRAY_SIZE`, firing real `CONTROL_AF_TRIGGER_START` + `CONTROL_AE_PRECAPTURE_TRIGGER_START`.
-- **Tap & Hold for `AE/AF LOCK`:** Long-press (430ms) anywhere on the viewfinder triggers haptic feedback, an Apple-style double-pulse lock reticle, and a top `AE/AF LOCK` pill that genuinely locks physical lens focus and `CONTROL_AE_LOCK` in Camera2 hardware.
-- **Swipe Up / Down Live Exposure Slider:** Slide your finger up or down right on the viewfinder (after tapping, while holding, or directly) to smoothly adjust hardware `CONTROL_AE_EXPOSURE_COMPENSATION` across your sensor's full EV range with an animated Sun Slider + live EV badge. When `AE/AF LOCK` is active, exposure smoothly settles to your chosen brightness and re-locks hardware AE automatically.
-- **Aspect-Ratio-Correct Viewfinder + Live Telemetry:** Undistorted center-crop `TextureView` preview and real-time `ISO • Shutter • EV` readout directly from Camera2 `TotalCaptureResult`.
+## What's New in Part 2 (`v3`)
+- **True Full-Sensor Detection & Unbinned Capture (50MP / 64MP / 108MP / 200MP):** Inspects Android 12+ `SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION` and attaches a dedicated maximum-resolution `ImageReader` with `SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION`. Shows your phone's real full-sensor resolution (`W×H` & MP) directly in `SUPER-RES HDR` mode.
+- **Real Multi-Exposure Hardware Bracketing (`-2.0 EV` to `+2.0 EV`):** Captures 8, 12, or 20 genuine frames across exposure brackets (e.g., Frame 1 `0 EV` sharp anchor, Frame 2 `-2.0 EV` highlight rescue for blown skies/lights, Frame 3 `+2.0 EV` shadow rescue for dark indoor detail, plus mid-brackets & sub-pixel detail frames) using exact zero-lag manual `SENSOR_EXPOSURE_TIME` / `SENSOR_SENSITIVITY` bracketing on `FULL`/`LEVEL_3` sensors (with AE convergence fallback on `LIMITED` sensors).
+- **C++17 Streaming Mertens HDR Exposure Fusion + Sub-Pixel Super-Resolution (Zero OOM!):**
+  - Streams each full-sensor frame through temp storage and a compact `Q8` native C++ accumulator (~8.75 bytes/pixel), preventing Out-Of-Memory crashes even at 50MP/64MP.
+  - Uses **Exposure-Invariant Sobel Gradient Alignment** so `-2 EV` and `+2 EV` frames align sub-pixel-accurately with `0 EV`.
+  - Applies **Mertens Quality Weighting (`Well-Exposedness × Local Contrast × Saturation`) + Exposure-Normalized Anti-Ghosting** so `-EV` frames automatically fix blown highlights and `+EV` frames automatically rescue dark shadows while eliminating moving-subject ghosts.
+  - Finishes with **Noise-Gated Deconvolution + Filmic Micro-Contrast** and writes real EXIF proof metadata (`Lumina Pro Camera v3 (HDR-MFSR)`).
+- Includes all **Part 1 (`v2`)** upgrades: Tap-to-Focus, Tap & Hold `AE/AF LOCK`, Swipe Up/Down Sun Exposure Slider, Live Hardware Telemetry, and Center-Crop Viewfinder.
 
 ## Build on GitHub Actions
-1. Unzip `LuminaProCamera_Android-v2.zip` and replace all files in your GitHub repo's `main` branch.
+1. Unzip `LuminaProCamera_Android-v3.zip` and replace all files in your GitHub repo's `main` branch.
 2. Open **Actions -> Build Lumina Pro Camera APK** and download the compiled `LuminaProCamera-debug-apk` artifact.

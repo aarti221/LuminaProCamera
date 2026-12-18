@@ -1,13 +1,18 @@
 package com.luminapro.camera.ui
 
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.util.Size
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.luminapro.camera.ai.AiVisionAnalyzer
+import com.luminapro.camera.engine.CapturedHdrFrame
 import com.luminapro.camera.engine.ProCamera2Controller
 import com.luminapro.camera.model.*
 import com.luminapro.camera.nativebridge.NativeImageEngine
@@ -22,8 +27,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -147,7 +157,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         activeSurfaceTexture?.let { st ->
             onSurfaceAvailable(st, onPreviewGeometryReady ?: { _, _ -> })
         }
-        showToast(if (next) "Full Sensor Area Active" else "Binned Sensor Mode")
+        val caps = _uiState.value.capabilities
+        val label = if (next) {
+            "Full Sensor ${String.format("%.0f", caps.maxSensorMegapixels)}MP (${caps.maxSensorWidth}×${caps.maxSensorHeight})"
+        } else {
+            "Standard ${String.format("%.0f", caps.standardMegapixels)}MP Mode"
+        }
+        showToast(label)
+    }
+
+    fun toggleHdrBracketing() {
+        val next = !_uiState.value.hdrBracketingEnabled
+        _uiState.update { it.copy(hdrBracketingEnabled = next) }
+        showToast(if (next) "Multi-Exposure HDR Bracket ON (-2 to +2 EV)" else "Single-Exposure Detail Stack")
     }
 
     fun toggleCameraFacing() {
@@ -216,6 +238,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         cameraController.updateControls(manualParams = params)
     }
+
+    // =========================================================================
+    // PART 1: APPLE + XIAOMI PRO FOCUS & EXPOSURE GESTURE HANDLERS
+    // =========================================================================
 
     fun onTapToFocus(nx: Float, ny: Float) {
         val state = _uiState.value
@@ -421,7 +447,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         when (state.mode) {
             CaptureMode.CINEMATIC_VIDEO -> toggleVideoRecording()
-            CaptureMode.SUPER_RES_8K -> runSuperRes8KCapture()
+            CaptureMode.SUPER_RES_8K -> runFullSensorHdrSuperResCapture()
             CaptureMode.PORTRAIT_8F -> runPortrait8FrameCapture()
             CaptureMode.PHOTO, CaptureMode.PRO -> runSingleOrRawCapture()
         }
@@ -434,6 +460,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     isProcessing = true,
                     processingTitle = "Capturing ${state.outputFormat.label}...",
+                    processingSubtitle = "",
                     processingProgress = 0.25f
                 )
             }
@@ -463,7 +490,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val base = frames.firstOrNull()
                 if (base != null) {
-                    _uiState.update { it.copy(processingTitle = "Applying ${state.colorProfile.label}...", processingProgress = 0.7f) }
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = "Applying ${state.colorProfile.label}...",
+                            processingProgress = 0.7f
+                        )
+                    }
                     val graded = applyColorProfile(base, state.colorProfile)
                     val uri = mediaExport.saveBitmap(graded, state.outputFormat, "LUMINA_PHOTO")
                     if (graded !== base) graded.recycle()
@@ -478,71 +510,322 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun runSuperRes8KCapture() {
+    // =========================================================================
+    // PART 2: TRUE FULL-SENSOR (50MP/64MP/108MP) MULTI-EXPOSURE HDR + SUPER-RES
+    // Streamed frame-by-frame through C++17 Mertens Exposure Fusion + Sub-Pixel Alignment!
+    // =========================================================================
+
+    private fun decodeFrameFromDisk(
+        frame: CapturedHdrFrame,
+        targetMaxDim: Int? // null = FULL NATIVE SENSOR RESOLUTION (e.g., 50MP/64MP!)
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(frame.file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        if (targetMaxDim != null) {
+            while (bounds.outWidth / sample > targetMaxDim || bounds.outHeight / sample > targetMaxDim) {
+                sample *= 2
+            }
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeFile(frame.file.absolutePath, opts) ?: return null
+        if (frame.sensorOrientation == 0 && !frame.isMirrored) return raw
+
+        val matrix = Matrix().apply {
+            postRotate(frame.sensorOrientation.toFloat())
+            if (frame.isMirrored) postScale(-1f, 1f)
+        }
+        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        if (rotated !== raw) raw.recycle()
+        return rotated
+    }
+
+    private fun computeSafeOutputDimensions(
+        srcW: Int,
+        srcH: Int,
+        useMaxSensor: Boolean
+    ): Pair<Int, Int> {
+        val srcMp = (srcW.toLong() * srcH.toLong()) / 1_000_000.0
+
+        // Target dimensions:
+        // - If sensor is already high-MP (>= 24MP, e.g., 50MP / 64MP / 108MP): keep 1:1 true native full-sensor pixels!
+        // - If sensor is standard 12MP–20MP: super-resolve onto a genuine 1.6x–2.0x 8K grid!
+        val desiredScale = when {
+            srcMp >= 24.0 -> 1.0
+            useMaxSensor -> min(2.0, sqrt(36_000_000.0 / max(1.0, srcW.toDouble() * srcH.toDouble())))
+            else -> 1.5
+        }
+        var targetW = (srcW * desiredScale).roundToInt()
+        var targetH = (srcH * desiredScale).roundToInt()
+
+        // Dynamically inspect real Java heap + system RAM so we NEVER crash with OOM on any phone!
+        val am = getApplication<Application>().getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+
+        val javaHeapMax = Runtime.getRuntime().maxMemory()
+        // An ARGB_8888 Bitmap takes 4 bytes/pixel. Keep single final output bitmap <= 48% of Java max heap.
+        val maxPixelsJava = (javaHeapMax * 0.48 / 4.0).toLong().coerceAtLeast(12_000_000L)
+        // Native C++ HdrMfsrSession takes ~8.75 bytes/pixel. Keep <= 42% of currently available system RAM.
+        val maxPixelsNative = (memInfo.availMem * 0.42 / 8.75).toLong().coerceAtLeast(12_000_000L)
+        // Absolute upper cap at 66MP (~9400x7050) for practical mobile processing speed
+        val safeMaxPixels = minOf(maxPixelsJava, maxPixelsNative, 66_000_000L)
+
+        val desiredPixels = targetW.toLong() * targetH.toLong()
+        if (desiredPixels > safeMaxPixels) {
+            val shrink = sqrt(safeMaxPixels.toDouble() / desiredPixels.toDouble())
+            targetW = (targetW * shrink).roundToInt()
+            targetH = (targetH * shrink).roundToInt()
+        }
+
+        // Keep dimensions even
+        targetW = (targetW / 2) * 2
+        targetH = (targetH / 2) * 2
+        return targetW.coerceAtLeast(1024) to targetH.coerceAtLeast(1024)
+    }
+
+    private fun runFullSensorHdrSuperResCapture() {
         val state = _uiState.value
         val frameCount = state.superResFrameCount
+        val hdrEnabled = state.hdrBracketingEnabled
+        val burstTempDir = File(getApplication<Application>().cacheDir, "hdr_mfsr_${System.currentTimeMillis()}")
+
         viewModelScope.launch(Dispatchers.Default) {
             _uiState.update {
                 it.copy(
                     isProcessing = true,
-                    processingTitle = "Capturing $frameCount RAW-detail frames (0/$frameCount)...",
-                    processingProgress = 0.05f
+                    processingTitle = "Full-Sensor HDR Burst (0/$frameCount)",
+                    processingSubtitle = "Initializing ${state.capabilities.maxSensorWidth}×${state.capabilities.maxSensorHeight} sensor...",
+                    processingProgress = 0.04f
                 )
             }
-            val burst = mutableListOf<Bitmap>()
+
+            var sessionHandle = 0L
             try {
-                val captured = cameraController.captureFrameBurst(
+                // PHASE 1: Capture real full-sensor exposure-bracketed frames directly to temp JPEGs
+                val capturedFrames = cameraController.captureFullSensorHdrBracketBurst(
                     frameCount = frameCount,
-                    disableIspSharpening = true,
-                    maxDecodeDimension = 2200
-                ) { idx, total ->
+                    hdrBracketingEnabled = hdrEnabled,
+                    burstTempDir = burstTempDir
+                ) { idx, total, role, rawW, rawH, iso, expNs ->
+                    val mp = (rawW.toLong() * rawH.toLong()) / 1_000_000f
+                    val expStr = expNs?.let { "1/${(1_000_000_000.0 / it.coerceAtLeast(1L)).toInt()}s" } ?: ""
+                    val isoStr = iso?.let { "ISO $it" } ?: ""
                     _uiState.update {
                         it.copy(
-                            processingTitle = "Capturing frame $idx/$total...",
-                            processingProgress = 0.05f + 0.50f * (idx.toFloat() / total.toFloat())
+                            processingTitle = "Capturing Frame $idx/$total • ${String.format("%.1f", mp)}MP",
+                            processingSubtitle = "$role  $isoStr $expStr".trim(),
+                            processingProgress = 0.05f + 0.35f * (idx.toFloat() / total.toFloat())
                         )
                     }
                 }
-                burst.addAll(captured)
-                if (burst.isEmpty()) {
+
+                if (capturedFrames.isEmpty()) {
                     finishCapture(null, "Burst capture returned 0 frames")
                     return@launch
                 }
 
-                val srcW = burst[0].width
-                val srcH = burst[0].height
-                val scale = min(2.0f, 7680f / maxOf(srcW, srcH).toFloat()).coerceAtLeast(1.5f)
-                val outW = (srcW * scale).toInt()
-                val outH = (srcH * scale).toInt()
-
+                // PHASE 2: Fast Proxy Sharpness & Exposure Analysis -> Pick Sharpest 0-EV Anchor Frame
                 _uiState.update {
                     it.copy(
-                        processingTitle = "C++ NDK Aligning ${burst.size} frames -> ${outW}x${outH} Super-Res...",
-                        processingProgress = 0.65f
+                        processingTitle = "Analyzing ${capturedFrames.size} Frames...",
+                        processingSubtitle = "Measuring sharpness, highlights & shadows",
+                        processingProgress = 0.42f
+                    )
+                }
+
+                var bestRefIdx = 0
+                var bestAnchorScore = -1e18
+                val proxyMetrics = Array(capturedFrames.size) { FloatArray(4) }
+
+                for (i in capturedFrames.indices) {
+                    val proxy = decodeFrameFromDisk(capturedFrames[i], targetMaxDim = 960)
+                    if (proxy != null) {
+                        NativeImageEngine.nativeComputeSharpnessAndExposure(proxy, proxyMetrics[i])
+                        val sharpness = proxyMetrics[i][0].toDouble()
+                        val meanLuma = proxyMetrics[i][1].toDouble()
+                        val clipHigh = proxyMetrics[i][2].toDouble()
+                        val crushLow = proxyMetrics[i][3].toDouble()
+                        val evPenalty = abs(capturedFrames[i].targetEvOffset.toDouble()) * 0.65
+                        // Prefer sharp, near-0-EV, well-exposed frame as reference anchor
+                        val anchorScore = (sharpness / (1.0 + evPenalty)) *
+                            (1.0 - clipHigh * 0.5 - crushLow * 0.5) *
+                            (1.0 - abs(meanLuma - 0.48))
+                        if (anchorScore > bestAnchorScore) {
+                            bestAnchorScore = anchorScore
+                            bestRefIdx = i
+                        }
+                        proxy.recycle()
+                    }
+                }
+
+                // PHASE 3: Exposure-Invariant Sobel Gradient Sub-Pixel Alignment (proxy space)
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Sub-Pixel Gradient Alignment...",
+                        processingSubtitle = "Aligning highlights, shadows & micro-tremors",
+                        processingProgress = 0.48f
+                    )
+                }
+
+                val refProxy = decodeFrameFromDisk(capturedFrames[bestRefIdx], targetMaxDim = 960)
+                val proxyW = refProxy?.width ?: 960
+                val proxyH = refProxy?.height ?: 720
+                val shiftProxyX = FloatArray(capturedFrames.size)
+                val shiftProxyY = FloatArray(capturedFrames.size)
+
+                if (refProxy != null) {
+                    for (i in capturedFrames.indices) {
+                        if (i == bestRefIdx) continue
+                        val curProxy = decodeFrameFromDisk(capturedFrames[i], targetMaxDim = 960)
+                        if (curProxy != null) {
+                            if (curProxy.width == refProxy.width && curProxy.height == refProxy.height) {
+                                val outXY = FloatArray(2)
+                                NativeImageEngine.nativeEstimateGradientShift(refProxy, curProxy, outXY)
+                                shiftProxyX[i] = outXY[0]
+                                shiftProxyY[i] = outXY[1]
+                            }
+                            curProxy.recycle()
+                        }
+                    }
+                    refProxy.recycle()
+                }
+
+                // Determine real rotated full-sensor pixel dimensions from Frame 0
+                val refFrame = capturedFrames[bestRefIdx]
+                val isRotated = (refFrame.sensorOrientation == 90 || refFrame.sensorOrientation == 270)
+                val fullSensorW = if (isRotated) refFrame.rawHeight else refFrame.rawWidth
+                val fullSensorH = if (isRotated) refFrame.rawWidth else refFrame.rawHeight
+
+                var (outW, outH) = computeSafeOutputDimensions(fullSensorW, fullSensorH, state.useMaxSensorArea)
+
+                // Allocate native C++ streaming HDR+MFSR accumulator (step down gracefully if low RAM)
+                sessionHandle = NativeImageEngine.nativeCreateHdrMfsrSession(outW, outH)
+                if (sessionHandle == 0L) {
+                    outW = ((outW * 0.75f).toInt() / 2) * 2
+                    outH = ((outH * 0.75f).toInt() / 2) * 2
+                    sessionHandle = NativeImageEngine.nativeCreateHdrMfsrSession(outW, outH)
+                }
+                if (sessionHandle == 0L) {
+                    finishCapture(null, "Not enough free RAM for full-sensor fusion")
+                    return@launch
+                }
+
+                val refIso = refFrame.actualIso
+                val refExp = refFrame.actualExposureNs
+                val outMp = (outW.toLong() * outH.toLong()) / 1_000_000f
+
+                // Decode cap for streaming each input frame: match full native sensor size (capped only to safe heap)
+                val maxInputDim = max(outW, outH).coerceAtMost(9600)
+
+                // PHASE 4: Stream Anchor Reference FIRST, then all remaining HDR/Detail frames into C++!
+                val order = buildList {
+                    add(bestRefIdx)
+                    for (i in capturedFrames.indices) {
+                        if (i != bestRefIdx) add(i)
+                    }
+                }
+
+                var mergedCount = 0
+                for ((stepIdx, frameIdx) in order.withIndex()) {
+                    val frame = capturedFrames[frameIdx]
+                    val isRef = (frameIdx == bestRefIdx)
+
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = "C++ HDR Fusion ${stepIdx + 1}/${order.size} • ${String.format("%.1f", outMp)}MP",
+                            processingSubtitle = "Merging ${frame.roleLabel}",
+                            processingProgress = 0.52f + 0.34f * ((stepIdx + 1).toFloat() / order.size.toFloat())
+                        )
+                    }
+
+                    val fullBmp = decodeFrameFromDisk(frame, targetMaxDim = maxInputDim) ?: continue
+                    try {
+                        // Scale proxy sub-pixel shift accurately into this decoded frame's exact pixel grid
+                        val sxScale = fullBmp.width.toFloat() / proxyW.toFloat().coerceAtLeast(1f)
+                        val syScale = fullBmp.height.toFloat() / proxyH.toFloat().coerceAtLeast(1f)
+                        val fullDx = shiftProxyX[frameIdx] * sxScale
+                        val fullDy = shiftProxyY[frameIdx] * syScale
+
+                        // Compute exact linear exposure ratio relative to the anchor frame
+                        val expRatio = if (refIso != null && refExp != null &&
+                            frame.actualIso != null && frame.actualExposureNs != null &&
+                            refIso > 0 && refExp > 0L
+                        ) {
+                            ((frame.actualIso.toDouble() * frame.actualExposureNs.toDouble()) /
+                                (refIso.toDouble() * refExp.toDouble())).toFloat()
+                        } else {
+                            2.0.pow((frame.targetEvOffset - refFrame.targetEvOffset).toDouble()).toFloat()
+                        }.coerceIn(0.12f, 8.0f)
+
+                        val ok = NativeImageEngine.nativeAccumulateHdrFrame(
+                            sessionHandle = sessionHandle,
+                            frameBitmap = fullBmp,
+                            shiftX = fullDx,
+                            shiftY = fullDy,
+                            exposureRatio = expRatio,
+                            isReference = isRef
+                        )
+                        if (ok) mergedCount++
+                    } finally {
+                        // Release input frame immediately -> keeps RAM flat even across 20 full-sensor frames!
+                        if (!fullBmp.isRecycled) fullBmp.recycle()
+                    }
+                }
+
+                // PHASE 5: Finalize Deconvolution & Filmic HDR Tone-Mapping in C++
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Reconstructing ${outW}×${outH} Micro-Detail...",
+                        processingSubtitle = "C++ Noise-Gated Deconvolution + ${state.colorProfile.label}",
+                        processingProgress = 0.90f
                     )
                 }
 
                 val outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-                val ok = NativeImageEngine.nativeSuperResolveBurst(
-                    inputBitmaps = burst.toTypedArray(),
+                val finalized = NativeImageEngine.nativeFinalizeHdrMfsrSession(
+                    sessionHandle = sessionHandle,
                     outputBitmap = outBitmap,
-                    detailStrength = 1.25f
+                    detailStrength = 1.15f,
+                    localToneBoost = if (hdrEnabled) 0.28f else 0.16f
                 )
 
-                _uiState.update {
-                    it.copy(processingTitle = "Applying ${state.colorProfile.label} & Encoding...", processingProgress = 0.90f)
-                }
+                // Release C++ native accumulator memory BEFORE color-grading/saving to minimize peak RAM
+                NativeImageEngine.nativeDestroyHdrMfsrSession(sessionHandle)
+                sessionHandle = 0L
 
-                val finalBitmap = if (ok) applyColorProfile(outBitmap, state.colorProfile) else outBitmap
-                val uri = mediaExport.saveBitmap(finalBitmap, state.outputFormat, "LUMINA_8K_${burst.size}F")
+                val finalBitmap = if (finalized) applyColorProfile(outBitmap, state.colorProfile) else outBitmap
+                val drSpan = if (hdrEnabled) "HDR -2.0/+2.0 EV" else "Single-EV MFSR"
+                val exifDesc = "Merged $mergedCount full-sensor frames ($drSpan) | Sensor ${fullSensorW}x${fullSensorH} -> Output ${outW}x${outH} (${String.format("%.1f", outMp)}MP)"
+
+                val uri = mediaExport.saveBitmap(
+                    bitmap = finalBitmap,
+                    format = state.outputFormat,
+                    prefix = "LUMINA_HDR_${mergedCount}F_${outMp.roundToInt()}MP",
+                    exifDescription = exifDesc
+                )
 
                 if (finalBitmap !== outBitmap) finalBitmap.recycle()
                 outBitmap.recycle()
-                finishCapture(uri, "Saved ${burst.size}-Frame Super-Res (${outW}×${outH})")
+
+                finishCapture(
+                    uri,
+                    "Saved ${mergedCount}F ${if (hdrEnabled) "HDR " else ""}Super-Res • ${outW}×${outH} (${String.format("%.1f", outMp)}MP)"
+                )
+            } catch (e: OutOfMemoryError) {
+                finishCapture(null, "Memory limit reached — try 8F or standard mode")
             } catch (e: Exception) {
-                finishCapture(null, "Super-Res Error: ${e.message}")
+                finishCapture(null, "HDR Super-Res Error: ${e.message}")
             } finally {
-                burst.forEach { if (!it.isRecycled) it.recycle() }
+                if (sessionHandle != 0L) {
+                    NativeImageEngine.nativeDestroyHdrMfsrSession(sessionHandle)
+                }
+                burstTempDir.deleteRecursively()
             }
         }
     }
@@ -554,6 +837,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     isProcessing = true,
                     processingTitle = "Portrait 8F: Capturing 4 High-Res frames...",
+                    processingSubtitle = "Preparing 4 Detail + 4 Depth frames",
                     processingProgress = 0.05f
                 )
             }
@@ -701,13 +985,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 isProcessing = false,
                 processingProgress = 0f,
                 processingTitle = "",
+                processingSubtitle = "",
                 lastSavedUri = uri ?: it.lastSavedUri,
                 statusToast = message
             )
         }
         refreshGallery()
         viewModelScope.launch {
-            delay(3000L)
+            delay(3600L)
             _uiState.update { if (it.statusToast == message) it.copy(statusToast = null) else it }
         }
     }

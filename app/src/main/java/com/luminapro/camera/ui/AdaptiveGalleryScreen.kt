@@ -146,7 +146,7 @@ private fun GalleryThumbnailTile(
                 modifier = Modifier.fillMaxSize()
             )
         }
-        if (item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
+        if (item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -155,8 +155,13 @@ private fun GalleryThumbnailTile(
                     .background(Color(0xCC000000))
                     .padding(horizontal = 5.dp, vertical = 2.dp)
             ) {
+                val badge = when {
+                    item.displayName.contains("HDR") -> "HDR SR"
+                    item.displayName.contains("8K") -> "8K SR"
+                    else -> "8F PORTRAIT"
+                }
                 Text(
-                    text = if (item.displayName.contains("8K")) "8K SR" else "8F PORTRAIT",
+                    text = badge,
                     color = AppleGold,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold

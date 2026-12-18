@@ -36,10 +36,13 @@ import com.luminapro.camera.model.FocusStatus
 import com.luminapro.camera.model.HardwareCapabilities
 import com.luminapro.camera.model.ProManualParams
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 data class RawCaptureBundle(
     val image: Image,
@@ -55,6 +58,18 @@ data class LiveHardwareTelemetry(
     val aeLocked: Boolean
 )
 
+data class CapturedHdrFrame(
+    val file: File,
+    val rawWidth: Int,
+    val rawHeight: Int,
+    val sensorOrientation: Int,
+    val isMirrored: Boolean,
+    val targetEvOffset: Float,
+    val actualIso: Int?,
+    val actualExposureNs: Long?,
+    val roleLabel: String
+)
+
 class ProCamera2Controller(private val context: Context) {
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -68,7 +83,10 @@ class ProCamera2Controller(private val context: Context) {
     private var previewSurface: Surface? = null
     private var currentPreviewSize: Size = Size(1920, 1080)
 
+    // Dedicated standard-res reader + optional true unbinned 50MP/64MP/108MP reader
     private var jpegReader: ImageReader? = null
+    private var maxResJpegReader: ImageReader? = null
+    private var activeMaxResEnabled: Boolean = false
     private var rawReader: ImageReader? = null
     private var mediaRecorder: MediaRecorder? = null
     private var currentVideoFile: File? = null
@@ -89,6 +107,12 @@ class ProCamera2Controller(private val context: Context) {
     private var pendingAeLockAfterFocus: Boolean = false
     private var lastTelemetryDispatchMs: Long = 0L
 
+    // Real-time metered scene exposure from repeating Camera2 preview (used for exact HDR shutter bracketing!)
+    @Volatile
+    private var lastMeteredIso: Int = 200
+    @Volatile
+    private var lastMeteredExposureNs: Long = 16_666_666L
+
     private var autoReturnContinuousAfRunnable: Runnable? = null
     private var delayedAeLockRunnable: Runnable? = null
 
@@ -104,6 +128,9 @@ class ProCamera2Controller(private val context: Context) {
             val aeLocked = result.get(CaptureResult.CONTROL_AE_LOCK) == true
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+
+            if (iso != null && iso > 0) lastMeteredIso = iso
+            if (expNs != null && expNs > 0L) lastMeteredExposureNs = expNs
 
             if (pendingAeLockAfterFocus && isAeAfLocked && !isActivelyDraggingEv) {
                 val settled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
@@ -163,16 +190,37 @@ class ProCamera2Controller(private val context: Context) {
     fun getSensorOrientation(): Int =
         currentCharacteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
+    /**
+     * Finds the highest-megapixel main sensor for the requested facing (back or front),
+     * checking both standard and Android 12+ MAXIMUM_RESOLUTION streams.
+     */
     fun selectCameraId(front: Boolean): String? {
         val targetFacing = if (front) {
             CameraCharacteristics.LENS_FACING_FRONT
         } else {
             CameraCharacteristics.LENS_FACING_BACK
         }
-        return cameraManager.cameraIdList.firstOrNull { id ->
-            cameraManager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.LENS_FACING) == targetFacing
-        } ?: cameraManager.cameraIdList.firstOrNull()
+        val matchingIds = cameraManager.cameraIdList.filter { id ->
+            try {
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == targetFacing
+            } catch (_: Exception) {
+                false
+            }
+        }
+        if (matchingIds.isEmpty()) return cameraManager.cameraIdList.firstOrNull()
+
+        // Prefer the main camera with the largest true sensor resolution (e.g., 50MP/64MP/108MP main lens)
+        return matchingIds.maxByOrNull { id ->
+            try {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                val maxSize = getLargestJpegSize(chars, useMaxSensor = true)
+                val isPrimaryBias = if (id == matchingIds.first()) 1.05 else 1.0
+                (maxSize.width.toDouble() * maxSize.height.toDouble()) * isPrimaryBias
+            } catch (_: Exception) {
+                0.0
+            }
+        } ?: matchingIds.first()
     }
 
     fun inspectCapabilities(front: Boolean): HardwareCapabilities {
@@ -188,7 +236,11 @@ class ProCamera2Controller(private val context: Context) {
 
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
         val supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
-        val supportsMaxRes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val supportsManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) &&
+            chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) != null &&
+            chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) != null
+
+        val supportsUltraHiResCap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)
         } else false
 
@@ -197,8 +249,12 @@ class ProCamera2Controller(private val context: Context) {
             profiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
         } else false
 
-        val largestJpeg = getLargestJpegSize(chars, useMaxSensor = supportsMaxRes)
-        val mp = (largestJpeg.width.toLong() * largestJpeg.height.toLong()) / 1_000_000f
+        val stdSize = getLargestJpegSize(chars, useMaxSensor = false)
+        val maxSize = getLargestJpegSize(chars, useMaxSensor = true)
+        val stdMp = (stdSize.width.toLong() * stdSize.height.toLong()) / 1_000_000f
+        val maxMp = (maxSize.width.toLong() * maxSize.height.toLong()) / 1_000_000f
+        val hasDistinctMaxRes = supportsUltraHiResCap &&
+            (maxSize.width.toLong() * maxSize.height.toLong() > stdSize.width.toLong() * stdSize.height.toLong())
 
         val zoomRange: Range<Float> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: Range(1f, 8f)
@@ -213,10 +269,16 @@ class ProCamera2Controller(private val context: Context) {
 
         return HardwareCapabilities(
             hardwareLevelName = levelName,
-            supportsMaxSensorMode = supportsMaxRes,
+            supportsMaxSensorMode = hasDistinctMaxRes || maxMp >= 24f,
             supportsRawDng = supportsRaw,
             supports10BitLog = supports10Bit,
-            maxSensorMegapixels = mp,
+            supportsManualExposureBracket = supportsManualSensor,
+            maxSensorWidth = maxSize.width,
+            maxSensorHeight = maxSize.height,
+            maxSensorMegapixels = maxMp,
+            standardSensorWidth = stdSize.width,
+            standardSensorHeight = stdSize.height,
+            standardMegapixels = stdMp,
             minZoom = zoomRange.lower,
             maxZoom = zoomRange.upper,
             evMin = evRange.lower,
@@ -252,12 +314,33 @@ class ProCamera2Controller(private val context: Context) {
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
         previewSurface = Surface(surfaceTexture)
 
-        val stillSize = getLargestJpegSize(chars, useMaxSensor = useMaxSensor)
-        jpegReader = ImageReader.newInstance(stillSize.width, stillSize.height, ImageFormat.JPEG, 6)
+        val stdStillSize = getLargestJpegSize(chars, useMaxSensor = false)
+        jpegReader = ImageReader.newInstance(stdStillSize.width, stdStillSize.height, ImageFormat.JPEG, 4)
 
+        // If Android 12+ sensor exposes a true unbinned 50MP/64MP/108MP/200MP JPEG stream,
+        // attach a dedicated max-res ImageReader so we can fire full-sensor bursts!
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        activeMaxResEnabled = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            useMaxSensor &&
+            caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)
+        ) {
+            val maxStillSize = getLargestJpegSize(chars, useMaxSensor = true)
+            if (maxStillSize.width.toLong() * maxStillSize.height.toLong() >
+                stdStillSize.width.toLong() * stdStillSize.height.toLong()
+            ) {
+                maxResJpegReader = ImageReader.newInstance(
+                    maxStillSize.width,
+                    maxStillSize.height,
+                    ImageFormat.JPEG,
+                    3
+                )
+                activeMaxResEnabled = true
+            }
+        }
+
         if (caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
-            val rawSize = getLargestRawSize(chars, useMaxSensor)
+            val rawSize = getLargestRawSize(chars, useMaxSensor = false)
             if (rawSize != null) {
                 rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2)
             }
@@ -267,7 +350,7 @@ class ProCamera2Controller(private val context: Context) {
             cameraManager.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     cameraDevice = device
-                    createPreviewSession(onError)
+                    createPreviewSession(includeMaxResReader = activeMaxResEnabled, onError = onError)
                     val sensorOri = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
                     onReady(inspectCapabilities(front), previewSize, sensorOri)
                 }
@@ -289,12 +372,15 @@ class ProCamera2Controller(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun createPreviewSession(onError: (String) -> Unit) {
+    private fun createPreviewSession(includeMaxResReader: Boolean, onError: (String) -> Unit) {
         val device = cameraDevice ?: return
         val pSurface = previewSurface ?: return
         val jSurface = jpegReader?.surface ?: return
 
         val surfaces = mutableListOf(pSurface, jSurface)
+        if (includeMaxResReader) {
+            maxResJpegReader?.surface?.let { surfaces.add(it) }
+        }
         rawReader?.surface?.let { surfaces.add(it) }
 
         try {
@@ -316,13 +402,30 @@ class ProCamera2Controller(private val context: Context) {
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    onError("Camera2 session configuration failed")
+                    // Some OEM HALs disallow preview + maxRes + RAW simultaneously;
+                    // gracefully retry without RAW or without maxRes so camera ALWAYS opens!
+                    if (includeMaxResReader && rawReader != null) {
+                        rawReader?.close()
+                        rawReader = null
+                        createPreviewSession(includeMaxResReader = true, onError = onError)
+                    } else if (includeMaxResReader) {
+                        activeMaxResEnabled = false
+                        maxResJpegReader?.close()
+                        maxResJpegReader = null
+                        createPreviewSession(includeMaxResReader = false, onError = onError)
+                    } else {
+                        onError("Camera2 session configuration failed")
+                    }
                 }
             }, bgHandler)
         } catch (e: Exception) {
             onError("Create session error: ${e.message}")
         }
     }
+
+    // =========================================================================
+    // PART 1: HARDWARE TAP-TO-FOCUS, TAP-HOLD AE/AF LOCK & SWIPE EXPOSURE
+    // =========================================================================
 
     private fun mapNormalizedPointToSensorRect(nx: Float, ny: Float, boxFraction: Float = 0.16f): MeteringRectangle? {
         val chars = currentCharacteristics ?: return null
@@ -723,6 +826,274 @@ class ProCamera2Controller(private val context: Context) {
         }
     }
 
+    // =========================================================================
+    // PART 2: TRUE FULL-SENSOR (50MP/64MP/108MP) MULTI-EXPOSURE HDR BURST CAPTURE
+    // Streams raw full-sensor JPEGs directly to temp files -> ZERO Java Heap OOM!
+    // =========================================================================
+
+    private fun buildHdrBracketSchedule(frameCount: Int, hdrEnabled: Boolean): List<Pair<Float, String>> {
+        if (!hdrEnabled) {
+            return List(frameCount) { idx ->
+                0.0f to if (idx == 0) "Anchor 0 EV" else "Detail 0 EV"
+            }
+        }
+        return when {
+            frameCount <= 8 -> listOf(
+                0.0f to "Anchor (0.0 EV)",
+                -2.0f to "Highlight Rescue (-2.0 EV)",
+                +2.0f to "Shadow Rescue (+2.0 EV)",
+                -1.0f to "Sky/Mid-High (-1.0 EV)",
+                +1.0f to "Shadow Detail (+1.0 EV)",
+                0.0f to "Super-Res Detail (0.0 EV)",
+                -0.5f to "Crisp Highlights (-0.5 EV)",
+                +0.5f to "Clean Shadows (+0.5 EV)"
+            ).take(frameCount)
+            frameCount <= 12 -> listOf(
+                0.0f to "Anchor (0.0 EV)",
+                -2.0f to "Highlight Rescue (-2.0 EV)",
+                +2.0f to "Shadow Rescue (+2.0 EV)",
+                -1.3f to "Highlight Blend (-1.3 EV)",
+                +1.3f to "Shadow Blend (+1.3 EV)",
+                -0.7f to "Mid-High (-0.7 EV)",
+                +0.7f to "Mid-Shadow (+0.7 EV)",
+                0.0f to "Super-Res Detail (0.0 EV)",
+                -1.7f to "Deep Highlight (-1.7 EV)",
+                +1.7f to "Deep Shadow (+1.7 EV)",
+                -0.3f to "Fine Detail (-0.3 EV)",
+                +0.3f to "Fine Detail (+0.3 EV)"
+            ).take(frameCount)
+            else -> {
+                val pattern = listOf(
+                    0.0f to "Anchor (0.0 EV)",
+                    -2.0f to "Highlight Rescue (-2.0 EV)",
+                    +2.0f to "Shadow Rescue (+2.0 EV)",
+                    -1.3f to "Highlight Blend (-1.3 EV)",
+                    +1.3f to "Shadow Blend (+1.3 EV)",
+                    -0.7f to "Mid-High (-0.7 EV)",
+                    +0.7f to "Mid-Shadow (+0.7 EV)",
+                    0.0f to "Super-Res Detail (0.0 EV)",
+                    -1.7f to "Deep Highlight (-1.7 EV)",
+                    +1.7f to "Deep Shadow (+1.7 EV)"
+                )
+                List(frameCount) { i -> pattern[i % pattern.size] }
+            }
+        }
+    }
+
+    suspend fun captureFullSensorHdrBracketBurst(
+        frameCount: Int,
+        hdrBracketingEnabled: Boolean,
+        burstTempDir: File,
+        onFrameProgress: (index: Int, total: Int, roleLabel: String, width: Int, height: Int, iso: Int?, expNs: Long?) -> Unit
+    ): List<CapturedHdrFrame> {
+        val device = cameraDevice ?: return emptyList()
+        val session = captureSession ?: return emptyList()
+        val chars = currentCharacteristics ?: return emptyList()
+        val handler = bgHandler ?: return emptyList()
+
+        if (!burstTempDir.exists()) burstTempDir.mkdirs()
+
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+        val supportsManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(-12, 12)
+        val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()?.takeIf { it > 0f } ?: (1f / 3f)
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+        // Use true unbinned 50MP/64MP/108MP reader whenever available and MAX MP is enabled!
+        var useMaxResReader = activeMaxResEnabled && currentUseMaxSensor && maxResJpegReader != null
+        val schedule = buildHdrBracketSchedule(frameCount, hdrBracketingEnabled)
+        val results = mutableListOf<CapturedHdrFrame>()
+
+        // Snapshot current scene metered ISO & Shutter as our 0.0 EV anchor
+        val baseIso = lastMeteredIso.coerceAtLeast(50)
+        val baseExpNs = lastMeteredExposureNs.coerceAtLeast(100_000L)
+        val savedEvIndex = currentEvIndex
+
+        try {
+            for (i in schedule.indices) {
+                val (evOffset, roleLabel) = schedule[i]
+                val activeReader = if (useMaxResReader && maxResJpegReader != null) {
+                    maxResJpegReader!!
+                } else {
+                    jpegReader ?: break
+                }
+
+                // If device lacks manual sensor control, converge AE compensation on preview first
+                val useManualBracket = hdrBracketingEnabled && supportsManualSensor && isoRange != null && expRange != null
+                if (hdrBracketingEnabled && !useManualBracket && previewBuilder != null) {
+                    val targetEvIdx = (savedEvIndex + (evOffset / evStep).roundToInt())
+                        .coerceIn(evRange.lower, evRange.upper)
+                    try {
+                        previewBuilder!!.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                        previewBuilder!!.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, targetEvIdx)
+                        session.setRepeatingRequest(previewBuilder!!.build(), repeatingCaptureCallback, handler)
+                        delay(230L)
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val outFile = File(burstTempDir, String.format("hdr_frame_%02d.jpg", i))
+                val imageSavedDeferred = CompletableDeferred<Pair<Int, Int>?>()
+                val captureResultDeferred = CompletableDeferred<TotalCaptureResult?>()
+
+                activeReader.setOnImageAvailableListener({ r ->
+                    val img = r.acquireLatestImage()
+                    if (img != null) {
+                        try {
+                            val buf = img.planes[0].buffer
+                            val bytes = ByteArray(buf.remaining())
+                            buf.get(bytes)
+                            outFile.writeBytes(bytes)
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            imageSavedDeferred.complete(bounds.outWidth to bounds.outHeight)
+                        } catch (_: Exception) {
+                            imageSavedDeferred.complete(null)
+                        } finally {
+                            img.close()
+                        }
+                    }
+                }, handler)
+
+                val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(activeReader.surface)
+                    applyActiveControlsToBuilder(this, isVideo = false)
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && useMaxResReader) {
+                        set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                        // Note: MAX_RESOLUTION captures require 1.0x uncropped active array on many HALs
+                        if (currentZoomRatio <= 1.05f) {
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f)
+                        }
+                    }
+
+                    // Disable artificial ISP sharpening so C++ MFSR reconstructs real optical detail
+                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                    set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+
+                    if (useManualBracket) {
+                        // Exact zero-lag hardware exposure bracketing!
+                        val evMult = 2.0.pow(evOffset.toDouble())
+                        val totalExposureTarget = baseIso.toDouble() * baseExpNs.toDouble() * evMult
+
+                        var targetIso: Int
+                        var targetExpNs: Long
+                        if (evOffset < 0f) {
+                            // Underexpose for highlight rescue: shorten shutter & lower ISO for cleanest sky!
+                            targetIso = (baseIso * 0.75).roundToInt().coerceIn(isoRange!!.lower, isoRange.upper)
+                            targetExpNs = (totalExposureTarget / targetIso.toDouble()).toLong()
+                                .coerceIn(expRange!!.lower, expRange.upper)
+                        } else if (evOffset > 0f) {
+                            // Overexpose for shadow rescue: lengthen shutter up to handheld-safe 83ms (1/12s),
+                            // then shift any remaining positive EV into ISO to avoid hand-shake blur!
+                            val maxHandheldExpNs = minOf(expRange!!.upper, 83_333_333L)
+                            val desiredExpNs = (baseExpNs.toDouble() * evMult).toLong()
+                            if (desiredExpNs <= maxHandheldExpNs) {
+                                targetExpNs = desiredExpNs.coerceIn(expRange.lower, expRange.upper)
+                                targetIso = baseIso.coerceIn(isoRange!!.lower, isoRange.upper)
+                            } else {
+                                targetExpNs = maxHandheldExpNs.coerceIn(expRange.lower, expRange.upper)
+                                targetIso = (totalExposureTarget / targetExpNs.toDouble()).roundToInt()
+                                    .coerceIn(isoRange!!.lower, isoRange.upper)
+                            }
+                        } else {
+                            targetIso = baseIso.coerceIn(isoRange!!.lower, isoRange.upper)
+                            targetExpNs = baseExpNs.coerceIn(expRange!!.lower, expRange.upper)
+                        }
+
+                        set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.CONTROL_AE_LOCK, false)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, targetIso)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExpNs)
+                    } else if (hdrBracketingEnabled) {
+                        val targetEvIdx = (savedEvIndex + (evOffset / evStep).roundToInt())
+                            .coerceIn(evRange.lower, evRange.upper)
+                        set(CaptureRequest.CONTROL_AE_LOCK, false)
+                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, targetEvIdx)
+                    }
+                }
+
+                try {
+                    session.capture(
+                        reqBuilder.build(),
+                        object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(
+                                session: CameraCaptureSession,
+                                request: CaptureRequest,
+                                result: TotalCaptureResult
+                            ) {
+                                captureResultDeferred.complete(result)
+                            }
+                        },
+                        handler
+                    )
+                } catch (_: Exception) {
+                    if (useMaxResReader) {
+                        // Graceful HAL fallback if max-res request rejected
+                        useMaxResReader = false
+                        continue
+                    } else {
+                        break
+                    }
+                }
+
+                val savedDims = withTimeoutOrNull(4500L) { imageSavedDeferred.await() }
+                val totalRes = withTimeoutOrNull(1500L) { captureResultDeferred.await() }
+
+                if (savedDims == null) {
+                    if (useMaxResReader && results.isEmpty()) {
+                        // HAL timed out on max-res reader -> immediately fall back to standard full reader
+                        useMaxResReader = false
+                        continue
+                    }
+                    continue
+                }
+
+                val actualIso = totalRes?.get(CaptureResult.SENSOR_SENSITIVITY)
+                val actualExp = totalRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+
+                results.add(
+                    CapturedHdrFrame(
+                        file = outFile,
+                        rawWidth = savedDims.first,
+                        rawHeight = savedDims.second,
+                        sensorOrientation = sensorOrientation,
+                        isMirrored = isFront,
+                        targetEvOffset = evOffset,
+                        actualIso = actualIso,
+                        actualExposureNs = actualExp,
+                        roleLabel = roleLabel
+                    )
+                )
+
+                onFrameProgress(
+                    results.size,
+                    schedule.size,
+                    roleLabel,
+                    savedDims.first,
+                    savedDims.second,
+                    actualIso,
+                    actualExp
+                )
+            }
+        } finally {
+            // Restore normal repeating preview exposure cleanly
+            currentEvIndex = savedEvIndex
+            previewBuilder?.let { pb ->
+                applyActiveControlsToBuilder(pb, isVideo = mediaRecorder != null)
+                try {
+                    session.setRepeatingRequest(pb.build(), repeatingCaptureCallback, handler)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        return results
+    }
+
     suspend fun captureFrameBurst(
         frameCount: Int,
         disableIspSharpening: Boolean = true,
@@ -761,13 +1132,6 @@ class ProCamera2Controller(private val context: Context) {
                 addTarget(reader.surface)
                 applyActiveControlsToBuilder(this, isVideo = false)
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && currentUseMaxSensor) {
-                    val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
-                    if (caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)) {
-                        set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
-                    }
-                }
-
                 if (disableIspSharpening) {
                     set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
@@ -786,7 +1150,7 @@ class ProCamera2Controller(private val context: Context) {
             }
 
             session.capture(builder.build(), null, bgHandler)
-            val bmp = frameDeferred.await()
+            val bmp = withTimeoutOrNull(3500L) { frameDeferred.await() }
             if (bmp != null) {
                 bitmaps.add(bmp)
                 onFrameCaptured(i + 1, frameCount)
@@ -827,8 +1191,8 @@ class ProCamera2Controller(private val context: Context) {
             }
         }, bgHandler)
 
-        val rawImg = imageDeferred.await() ?: return null
-        val result = resultDeferred.await() ?: run {
+        val rawImg = withTimeoutOrNull(4000L) { imageDeferred.await() } ?: return null
+        val result = withTimeoutOrNull(2000L) { resultDeferred.await() } ?: run {
             rawImg.close()
             return null
         }
@@ -932,7 +1296,7 @@ class ProCamera2Controller(private val context: Context) {
             mediaRecorder = null
         }
         currentLogToneCurve = false
-        createPreviewSession(onError)
+        createPreviewSession(includeMaxResReader = activeMaxResEnabled, onError = onError)
         return file
     }
 
@@ -945,6 +1309,9 @@ class ProCamera2Controller(private val context: Context) {
             cameraDevice = null
             jpegReader?.close()
             jpegReader = null
+            maxResJpegReader?.close()
+            maxResJpegReader = null
+            activeMaxResEnabled = false
             rawReader?.close()
             rawReader = null
             mediaRecorder?.release()
@@ -972,12 +1339,22 @@ class ProCamera2Controller(private val context: Context) {
     }
 
     private fun getLargestJpegSize(chars: CameraCharacteristics, useMaxSensor: Boolean): Size {
-        val maxMap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && useMaxSensor) {
-            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
-        } else null
-        val map = maxMap ?: chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val sizes = map?.getOutputSizes(ImageFormat.JPEG)
-        return sizes?.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(4032, 3024)
+        val stdMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val stdLargest = stdMap?.getOutputSizes(ImageFormat.JPEG)
+            ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && useMaxSensor) {
+            val maxMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+            val maxLargest = maxMap?.getOutputSizes(ImageFormat.JPEG)
+                ?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            if (maxLargest != null &&
+                (stdLargest == null || maxLargest.width.toLong() * maxLargest.height.toLong() >=
+                    stdLargest.width.toLong() * stdLargest.height.toLong())
+            ) {
+                return maxLargest
+            }
+        }
+        return stdLargest ?: Size(4032, 3024)
     }
 
     private fun getLargestRawSize(chars: CameraCharacteristics, useMaxSensor: Boolean): Size? {

@@ -12,6 +12,7 @@ import android.media.Image
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
 import androidx.heifwriter.HeifWriter
 import com.luminapro.camera.model.GalleryMediaItem
 import com.luminapro.camera.model.OutputFormat
@@ -28,34 +29,50 @@ class MediaExportManager(private val context: Context) {
     fun saveBitmap(
         bitmap: Bitmap,
         format: OutputFormat,
-        prefix: String = "LUMINA"
+        prefix: String = "LUMINA",
+        exifDescription: String? = null
     ): Uri? {
         return when (format) {
-            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix)
-            OutputFormat.JPEG, OutputFormat.RAW_DNG -> saveAsJpeg(bitmap, prefix)
+            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription)
+            OutputFormat.JPEG, OutputFormat.RAW_DNG -> saveAsJpeg(bitmap, prefix, exifDescription)
         }
     }
 
-    private fun saveAsJpeg(bitmap: Bitmap, prefix: String): Uri? {
+    private fun saveAsJpeg(bitmap: Bitmap, prefix: String, exifDescription: String?): Uri? {
         val fileName = "${prefix}_${timestamp()}.jpg"
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/LuminaPro")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return null
+        val tempFile = File(context.cacheDir, fileName)
         return try {
-            context.contentResolver.openOutputStream(uri)?.use { out ->
+            tempFile.outputStream().use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+            }
+            if (exifDescription != null) {
+                try {
+                    val exif = ExifInterface(tempFile.absolutePath)
+                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumina Pro Camera v3 (HDR-MFSR)")
+                    exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, exifDescription)
+                    exif.saveAttributes()
+                } catch (_: Exception) {
+                }
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/LuminaPro")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                tempFile.inputStream().use { it.copyTo(out) }
             }
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             context.contentResolver.update(uri, values, null, null)
+            tempFile.delete()
             uri
         } catch (_: Exception) {
-            context.contentResolver.delete(uri, null, null)
+            tempFile.delete()
             null
         }
     }
@@ -75,7 +92,7 @@ class MediaExportManager(private val context: Context) {
                 .build()
             writer.start()
             writer.addBitmap(bitmap)
-            writer.stop(6000)
+            writer.stop(10000)
             writer.close()
 
             val values = ContentValues().apply {
