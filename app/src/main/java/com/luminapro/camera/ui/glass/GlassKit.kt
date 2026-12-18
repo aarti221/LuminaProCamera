@@ -156,11 +156,11 @@ fun GlassPill(
 ) {
     val p = LocalGlassPalette.current
     val shape = RoundedCornerShape(11.dp)
-    val bg = if (active) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.06f)
+    val bg = if (active) p.accent(tone) else Color.White.copy(alpha = 0.07f)
     val fg = when {
-        !enabled -> Color.White.copy(alpha = 0.35f)
-        active -> Color.White
-        else -> Color.White.copy(alpha = 0.82f)
+        !enabled -> Color.White.copy(alpha = 0.32f)
+        active -> if (tone == GlassTone.RED) Color.White else Color.Black
+        else -> Color.White.copy(alpha = 0.78f)
     }
     Box(
         modifier = modifier
@@ -340,7 +340,7 @@ fun GlassSliderRow(
                 .height(30.dp),
             colors = SliderDefaults.colors(
                 thumbColor = Color.White,
-                activeTrackColor = Color.White.copy(alpha = 0.75f),
+                activeTrackColor = p.gold,
                 inactiveTrackColor = Color.White.copy(alpha = 0.17f),
                 activeTickColor = Color.Transparent,
                 inactiveTickColor = Color.Transparent
@@ -372,8 +372,8 @@ fun GlassSwitch(
         modifier = modifier
             .size(width = 46.dp, height = 28.dp)
             .clip(shape)
-            .background(if (checked) Color.White.copy(alpha = 0.30f) else Color.White.copy(alpha = 0.10f))
-            .border(1.dp, if (checked) Color.White else Color.White.copy(alpha = 0.28f), shape)
+            .background(if (checked) p.gold else Color.White.copy(alpha = 0.14f))
+            .border(1.dp, if (checked) p.gold else p.stroke, shape)
             .clickable { onCheckedChange(!checked) },
         contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart
     ) {
@@ -382,7 +382,7 @@ fun GlassSwitch(
                 .padding(2.dp)
                 .size(22.dp)
                 .clip(CircleShape)
-                .background(Color.White)
+                .background(if (checked) Color.Black else Color.White)
         )
     }
 }
@@ -403,7 +403,11 @@ fun GlassButton(
         filled -> p.accent(tone)
         else -> Color.Transparent
     }
-    val fg = if (!enabled) Color.White.copy(alpha = 0.35f) else Color.White
+    val fg = when {
+        !enabled -> Color.White.copy(alpha = 0.35f)
+        filled && tone != GlassTone.RED -> Color.Black
+        else -> Color.White
+    }
     val border = when {
         !enabled -> Color.White.copy(alpha = 0.12f)
         filled -> p.accent(tone)

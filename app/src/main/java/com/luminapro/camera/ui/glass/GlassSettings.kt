@@ -2,11 +2,9 @@ package com.luminapro.camera.ui.glass
 
 import android.Manifest
 import android.content.pm.PackageManager
-import androidx.core.content.ContextCompat
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,10 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -37,7 +32,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -524,142 +518,6 @@ fun GlassUpdateDialog(
                     }
                     GlassButton(label = "Install Update", tone = GlassTone.GOLD, modifier = Modifier.weight(1.4f)) {
                         viewModel.startInAppUpdateNow()
-                    }
-                }
-            }
-        }
-    }
-}
-
-
-// V38: Complete Settings Toggle & Control Sheet wiring every camera toggle to CameraViewModel
-@Composable
-fun GlassCompleteSettingsSheet(
-    viewModel: com.luminapro.camera.ui.CameraViewModel,
-    onDismiss: () -> Unit
-) {
-    val state by viewModel.uiState.collectAsState()
-    val p = LocalGlassPalette.current
-    val context = LocalContext.current
-
-    val hasLocationPerm = ContextCompat.checkSelfPermission(
-        context,
-        android.Manifest.permission.ACCESS_FINE_LOCATION
-    ) == PackageManager.PERMISSION_GRANTED ||
-        ContextCompat.checkSelfPermission(
-            context,
-            android.Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-
-    val locationLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { perms ->
-        val granted = perms[android.Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            perms[android.Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (granted) {
-            viewModel.toggleGpsGeoTagging(true)
-        } else {
-            viewModel.showToast("Location permission denied")
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.62f))
-            .clickable { onDismiss() }
-    ) {
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .clickable(enabled = false) {},
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            color = p.sheet,
-            border = BorderStroke(1.dp, p.stroke)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "CAMERA & PRO CONTROLS",
-                        color = p.text,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                    GlassPill("DONE", active = true, tone = GlassTone.GOLD) { onDismiss() }
-                }
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("CAPTURE & LOW LIGHT", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    GlassSwitch(checked = state.hdrBracketingEnabled) { viewModel.toggleHdrBracketing() }
-                    GlassSwitch(checked = state.ultraHdrEnabled) { viewModel.toggleUltraHdr() }
-                    GlassSwitch(checked = state.lowLightBoostEnabled) { viewModel.toggleLowLightBoost() }
-                    GlassSwitch(checked = state.starShot.enabled) { viewModel.toggleStarShotMode() }
-                    GlassSwitch(checked = state.starShot.starAlignEnabled) { viewModel.toggleStarShotAlignment() }
-                    GlassSwitch(checked = state.motionPhotoConfig.enabled) { viewModel.toggleMotionPhoto() }
-
-                    Text("FOCUS, FRAMING & DISPLAY", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    GlassSwitch(checked = state.dslrAf.enabled) { viewModel.toggleDslrMultiPointAf() }
-                    GlassSwitch(checked = state.aiCompositionEnabled) { viewModel.toggleAiComposition() }
-                    GlassSwitch(checked = state.showGrid) { viewModel.toggleGrid() }
-                    GlassSwitch(checked = state.focusPeakingEnabled) { viewModel.toggleFocusPeaking() }
-                    GlassSwitch(checked = state.zebrasEnabled) { viewModel.toggleZebras() }
-                    GlassSwitch(checked = state.falseColorEnabled) { viewModel.toggleFalseColor() }
-                    GlassSwitch(checked = state.logToRec709Assist) { viewModel.toggleLogToRec709Assist() }
-                    GlassSwitch(
-                        checked = state.refreshRateMode == RefreshRateMode.AUTO_ADAPTIVE
-                    ) { viewModel.toggleRefreshRateMode() }
-
-                    Text("AUDIO, HARDWARE & PRESETS", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                    GlassSwitch(checked = state.audioConfig.noiseSuppressorEnabled) { viewModel.toggleAudioNoiseSuppressor() }
-                    GlassSwitch(checked = state.audioConfig.windHighPassEnabled) { viewModel.toggleAudioWindFilter() }
-                    GlassSwitch(checked = state.volumeButtonShutterEnabled) { viewModel.toggleVolumeButtonShutter() }
-                    GlassSwitch(
-                        checked = state.gpsGeoTagEnabled
-                    ) {
-                        if (hasLocationPerm) {
-                            viewModel.toggleGpsGeoTagging(true)
-                        } else {
-                            locationLauncher.launch(
-                                arrayOf(
-                                    android.Manifest.permission.ACCESS_FINE_LOCATION,
-                                    android.Manifest.permission.ACCESS_COARSE_LOCATION
-                                )
-                            )
-                        }
-                    }
-                    GlassSwitch(
-                        checked = state.modeCustomization.deepCustomizationEnabled
-                    ) {
-                        viewModel.toggleModeDeepCustomization(!state.modeCustomization.deepCustomizationEnabled)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    GlassButton("Reset Defaults", tone = GlassTone.RED, modifier = Modifier.weight(1f)) {
-                        viewModel.resetAllCameraSettingsToDefaults()
-                    }
-                    GlassButton("Close", tone = GlassTone.NEUTRAL, modifier = Modifier.weight(1f)) {
-                        onDismiss()
                     }
                 }
             }
