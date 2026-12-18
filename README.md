@@ -1,17 +1,19 @@
-# Lumina Pro Camera v10 (Parts 1–9 Complete — Redesigned UI, Cinema 9-Blade Launch Animation & Full Predictive Navigation)
+# Lumina Pro Camera v11 (Parts 1–10 — DSLR 9-Point Multi-Point Autofocus & Adaptive 60/90/120Hz Display Engine)
 
-Native Android Camera2 + OpenGL ES 3.0 + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app combining Apple Camera clarity, Blackmagic Cinema telemetry, and Xiaomi Leica tactile controls.
+Native Android Camera2 + OpenGL ES 3.0 + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 9 (`v10`)
-- **Cinema 9-Blade Mechanical Aperture Launch Animation (`LaunchSplashOverlay.kt`):**
-  - 4-phase 60/120fps native Compose `Canvas` boot animation: anamorphic light filament ignition -> 9 brushed gunmetal aperture blades opening (`f/16` -> `f/2.8` -> `f/1.4`) inside a rotating engraved focusing barrel with glass sheen sweep -> `LUMINA PRO` emblem & calibration bar -> iris portal bloom straight into the live viewfinder with staggered HUD cascade (replayable anytime via the top tools drawer `▶ INTRO`).
-- **Complete Jetpack Navigation Compose + System Swipe-Back Everywhere (`MainActivity.kt`):**
-  - Unified `NavHost` routing across `camera` (Home), `gallery`, `photo_editor` (Color + Part 8 Portrait Studio), and `video_editor` (Part 7 GPU Video LUT Studio) with smooth animated transitions and Android 13+ Predictive Back (`enableOnBackInvokedCallback="true"`).
-  - Swiping or pressing Back from any editor returns cleanly to Gallery; swiping or pressing Back from Gallery returns cleanly to Camera Home (plus one-tap Camera Home icon in editors).
-  - **Double Swipe-Back Exit Guard on Main Camera Home:** First swipe-back/press closes open drawers or AE/AF lock; when clear, shows `"Swipe or press back again to exit"` with haptic feedback and exits cleanly on the second swipe-back within 2 seconds.
-- **Full v10 UI Redesign (`CameraScreen.kt`, `TactileRulerDial.kt`, `Theme.kt`):**
-  - **Apple Clean + Blackmagic Cine + Lumina Hybrid HUD Switcher** (`CLEAN` / `HYBRID` / `CINE`) right in the floating frosted-glass top capsule.
-  - **Collapsible Top Tools Drawer (`▾`):** Houses Live GPU LUTs, Focus Peaking, Zebras, RGB Histogram, Grid, AI Comp, Volume Shutter toggle, and Launch Intro replay without cluttering the viewfinder.
-  - **Xiaomi Leica Tactile Tick-Mark Ruler Wheel (`TactileRulerDial.kt`):** Drag horizontally with stepped haptic ticks across Shutter Speed (`S`), `ISO`, `EV`, White Balance (`WB`), Manual Focus (`MF`), and Portrait `f/1.4–f/16` Aperture.
-  - **Live Last-Photo Thumbnail Button** on the shutter deck + precision multi-ring shutter button.
-- Includes all **Parts 1–8** hardware, C++17 NDK, OpenGL ES 3.0, ML Kit, and Signed Release CI features!
+## What's New in Part 10 (`v11`)
+- **DSLR 9-Point Multi-Point Autofocus Array (`CameraModels.kt`, `ProGpuViewfinderView.kt`, `ProCamera2Controller.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
+  - Classic 9-point DSLR AF diamond-grid across the central rule-of-thirds zone.
+  - Evaluates real-time edge contrast energy across all 9 points directly on the 160×120 GPU FBO readback buffer (sub-millisecond, zero extra Bitmap allocations) and prioritizes points overlapping ML Kit tracked faces/people.
+  - On shutter press, routes the exact union rectangle of the winning subject AF point(s) into Camera2 `CONTROL_AF_REGIONS` + `CONTROL_AE_REGIONS`, triggers hardware `CONTROL_AF_TRIGGER_START`, flashes **only the locked subject square(s) bright Mint Green** with a crisp haptic tick, and fires the capture.
+  - Toggleable anytime in the Top Tools Drawer (`9-PT AF` / `AF SPOT`).
+- **Auto-Adaptive 60 / 90 / 120Hz Smooth Display Engine (`AdaptiveRefreshRateManager.kt`, `MainActivity.kt`):**
+  - Automatically detects your phone's exact display panel (`60Hz`, `90Hz`, `120Hz`, or LTPO) at active physical resolution.
+  - Instantly ramps up to max supported refresh rate (up to `120Hz`) on every touch, during the 9-blade launch animation, Tactile Ruler Dial scrubbing, Gallery flings, and Portrait Studio brushing—then gracefully relaxes to `60Hz` when idle or recording 30fps video to protect battery and thermals.
+  - Decouples the OpenGL camera stream via `Surface.setFrameRate()` so Compose stays silky at 90/120Hz even over 30fps video or Night Mode.
+  - Toggleable in Top Tools Drawer (`AUTO 120Hz` / `60Hz ECO`) with a live `DISP 120Hz` / `90Hz` / `60Hz` telemetry readout in **Blackmagic Cine** HUD mode.
+- **Zero-Stutter 8.33 ms Frame Budget Polish (`MediaExportManager.kt`, `LaunchSplashOverlay.kt`, `CameraScreen.kt`):**
+  - Added memory-safe `LruCache<String, Bitmap>` thumbnail caching for 120Hz Gallery scrolling.
+  - Added `@Immutable` Compose state annotations and zero-allocation `Path` reuse in `LiveRgbHistogramCard` and `LaunchSplashOverlay`.
+- Includes all **Parts 1–9** features and the **Signed Release APK** GitHub Actions workflow.

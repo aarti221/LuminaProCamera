@@ -98,9 +98,9 @@ fun CameraScreen(
         if (targetUri != null) {
             latestThumb = withContext(Dispatchers.IO) {
                 if (latestMedia != null && latestMedia.uri == targetUri && latestMedia.isVideo) {
-                    viewModel.mediaExport.loadVideoThumbnail(targetUri, targetSize = 160)
+                    viewModel.mediaExport.loadVideoThumbnailCached(targetUri, targetSize = 180)
                 } else {
-                    viewModel.mediaExport.decodeBitmap(targetUri, maxDimension = 180)
+                    viewModel.mediaExport.decodeThumbnailCached(targetUri, maxDimension = 180)
                 }
             }
         }
@@ -142,7 +142,8 @@ fun CameraScreen(
         state.showHistogram,
         state.lowLightBoostEnabled,
         fe.isLowLightBoostActive,
-        fe.liveIso
+        fe.liveIso,
+        state.dslrAf.enabled
     ) {
         state.toGpuPreviewConfig()
     }
@@ -151,17 +152,35 @@ fun CameraScreen(
         gpuViewRef?.updatePreviewConfig(gpuConfig)
     }
 
-    LaunchedEffect(gpuViewRef, state.isProcessing, state.aiCompositionEnabled, state.mode, state.lockedPersonId) {
+    LaunchedEffect(gpuViewRef, state.isProcessing, state.aiCompositionEnabled, state.mode, state.lockedPersonId, state.dslrAf.enabled) {
         val needsAiFrames = !state.isProcessing &&
-            (state.mode == CaptureMode.CINEMATIC_VIDEO || state.aiCompositionEnabled || state.lockedPersonId != null)
+            (state.mode == CaptureMode.CINEMATIC_VIDEO || state.aiCompositionEnabled || state.lockedPersonId != null || state.dslrAf.enabled)
         gpuViewRef?.setAnalysisEnabled(needsAiFrames)
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    // Decouple OpenGL camera surface stream FPS from 120Hz Compose UI Choreographer
+    LaunchedEffect(gpuViewRef, state.mode, state.videoFps) {
+        val camHintFps = if (state.mode == CaptureMode.CINEMATIC_VIDEO && state.videoFps >= 60) 60f else 30f
+        gpuViewRef?.setCameraStreamFpsHint(camHintFps)
+    }
+
+    // Crisp DSLR tactile haptic tick right when Multi-Point AF snaps to Green Lock!
+    val dslrLockAnim = remember { Animatable(1f) }
+    LaunchedEffect(state.dslrAf.lockPulseId) {
+        if (state.dslrAf.lockPulseId > 0L) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            dslrLockAnim.snapTo(1.38f)
+            dslrLockAnim.animateTo(
+                targetValue = 1.0f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessHigh
+                )
+            )
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> gpuViewRef?.onResume()
@@ -305,6 +324,9 @@ fun CameraScreen(
                         renderer.onHistogramReady = { hist ->
                             viewModel.onLiveHistogramUpdated(hist)
                         }
+                        renderer.onAfZoneScoresReady = { scores ->
+                            viewModel.onAfZoneScoresUpdated(scores)
+                        }
                         renderer.onAnalysisFrameReady = { bmp ->
                             viewModel.analyzeLivePreviewFrame(bmp, rollDegreesRef.floatValue)
                         }
@@ -334,6 +356,76 @@ fun CameraScreen(
                     drawLine(Color.White.copy(alpha = 0.35f), Offset(cx - 88f, cy), Offset(cx - 56f, cy), strokeWidth = 2f)
                     drawLine(Color.White.copy(alpha = 0.35f), Offset(cx + 56f, cy), Offset(cx + 88f, cy), strokeWidth = 2f)
                     drawLine(lvlColor, Offset(cx - 46f, cy), Offset(cx + 46f, cy), strokeWidth = 2.8f, cap = StrokeCap.Round)
+                }
+
+                // Part 10: DSLR 9-Point Multi-Point Autofocus Array
+                val dslr = state.dslrAf
+                val showDslrArray = dslr.enabled &&
+                    state.mode != CaptureMode.CINEMATIC_VIDEO &&
+                    !fe.isVisible &&
+                    !fe.isAeAfLocked &&
+                    state.manualParams.manualFocusDistance == null &&
+                    (dslr.phase != DslrAfPhase.STANDBY || state.hudStyle != HudStyle.APPLE_CLEAN)
+
+                if (showDslrArray) {
+                    val baseSquare = 38f
+                    DslrAfGrid.POINTS.forEach { pt ->
+                        val px = pt.normX * w
+                        val py = pt.normY * h
+                        val isLockedPt = (dslr.phase == DslrAfPhase.LOCKED && dslr.lockedIndices.contains(pt.index))
+                        val isTrackedPt = dslr.trackedIndices.contains(pt.index)
+
+                        // When LOCKED, highlight ONLY the locked subject squares bright Mint Green (real DSLR look!)
+                        if (dslr.phase == DslrAfPhase.LOCKED && !isLockedPt) {
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.14f),
+                                radius = 2.5f,
+                                center = Offset(px, py)
+                            )
+                        } else {
+                            val sqScale = when {
+                                isLockedPt -> dslrLockAnim.value
+                                dslr.phase == DslrAfPhase.SCANNING && isTrackedPt -> 1.15f
+                                else -> 1.0f
+                            }
+                            val halfSq = (baseSquare * sqScale) * 0.5f
+                            val sqColor = when {
+                                isLockedPt -> MintOptimal
+                                dslr.phase == DslrAfPhase.SCANNING && isTrackedPt -> AppleGold
+                                dslr.phase == DslrAfPhase.SCANNING -> Color.White.copy(alpha = 0.48f)
+                                isTrackedPt -> AppleGold.copy(alpha = 0.72f)
+                                else -> Color.White.copy(alpha = 0.24f)
+                            }
+                            val sw = when {
+                                isLockedPt -> 3.6f
+                                isTrackedPt -> 2.4f
+                                else -> 1.5f
+                            }
+
+                            if (isLockedPt) {
+                                // Crisp outer green focus-lock glow halo
+                                drawRect(
+                                    color = MintOptimal.copy(alpha = 0.24f),
+                                    topLeft = Offset(px - halfSq - 5f, py - halfSq - 5f),
+                                    size = Size((halfSq + 5f) * 2f, (halfSq + 5f) * 2f),
+                                    style = Stroke(width = 3f)
+                                )
+                            }
+
+                            // Precision DSLR AF Point Square + tiny center cross-dot
+                            drawRect(
+                                color = sqColor,
+                                topLeft = Offset(px - halfSq, py - halfSq),
+                                size = Size(halfSq * 2f, halfSq * 2f),
+                                style = Stroke(width = sw)
+                            )
+                            drawCircle(
+                                color = sqColor,
+                                radius = if (pt.isCenterCrossType || isLockedPt) 3.2f else 2.0f,
+                                center = Offset(px, py)
+                            )
+                        }
+                    }
                 }
 
                 state.trackedPeople.forEach { person ->
@@ -605,6 +697,8 @@ fun CameraScreen(
                         CineTelemetryCell("SHUTTER", shutterLabel, Color.White)
                         CineTelemetryCell("EV", String.format("%+.1f", fe.evStops), if (fe.evIndex != 0) AppleGold else Color.White)
                         if (state.hudStyle == HudStyle.BLACKMAGIC_CINE) {
+                            CineTelemetryCell("DISP", "${state.activeRefreshRateHz}Hz", CyanPeak)
+                            CineTelemetryCell("AF", if (state.dslrAf.enabled) "9-PT" else "SPOT", MintOptimal)
                             CineTelemetryCell("LUT", state.colorProfile.label.take(6).uppercase(), LeicaRed)
                         }
                     }
@@ -728,6 +822,18 @@ fun CameraScreen(
                             active = state.showHistogram,
                             accent = AppleGold,
                             onClick = { viewModel.toggleHistogram() }
+                        )
+                        PillToggle(
+                            label = if (state.dslrAf.enabled) "9-PT AF" else "AF SPOT",
+                            active = state.dslrAf.enabled,
+                            accent = MintOptimal,
+                            onClick = { viewModel.toggleDslrMultiPointAf() }
+                        )
+                        PillToggle(
+                            label = if (state.refreshRateMode == RefreshRateMode.AUTO_ADAPTIVE) "AUTO ${state.maxRefreshRateHz}Hz" else "60Hz ECO",
+                            active = state.refreshRateMode == RefreshRateMode.AUTO_ADAPTIVE,
+                            accent = CyanPeak,
+                            onClick = { viewModel.toggleRefreshRateMode() }
                         )
                         PillToggle(
                             label = "GRID",
@@ -1329,6 +1435,8 @@ private fun LiveRgbHistogramCard(
             }
         }
 
+        val reuseFillPath = remember { Path() }
+        val reuseStrokePath = remember { Path() }
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1345,23 +1453,19 @@ private fun LiveRgbHistogramCard(
             fun drawChannelCurve(bins: FloatArray, fillColor: Color, strokeColor: Color) {
                 if (bins.size < 2) return
                 val stepX = w / (bins.size - 1).toFloat()
-                val fillPath = Path().apply {
-                    moveTo(0f, h)
-                    for (i in bins.indices) {
-                        lineTo(i * stepX, h - bins[i].coerceIn(0f, 1f) * h)
-                    }
-                    lineTo(w, h)
-                    close()
+                reuseFillPath.reset()
+                reuseFillPath.moveTo(0f, h)
+                reuseStrokePath.reset()
+                for (i in bins.indices) {
+                    val px = i * stepX
+                    val py = h - bins[i].coerceIn(0f, 1f) * h
+                    reuseFillPath.lineTo(px, py)
+                    if (i == 0) reuseStrokePath.moveTo(px, py) else reuseStrokePath.lineTo(px, py)
                 }
-                val strokePath = Path().apply {
-                    for (i in bins.indices) {
-                        val px = i * stepX
-                        val py = h - bins[i].coerceIn(0f, 1f) * h
-                        if (i == 0) moveTo(px, py) else lineTo(px, py)
-                    }
-                }
-                drawPath(fillPath, color = fillColor)
-                drawPath(strokePath, color = strokeColor, style = Stroke(width = 1.3f))
+                reuseFillPath.lineTo(w, h)
+                reuseFillPath.close()
+                drawPath(reuseFillPath, color = fillColor)
+                drawPath(reuseStrokePath, color = strokeColor, style = Stroke(width = 1.3f))
             }
 
             drawChannelCurve(histogram.blue, Color(0x383B82F6), Color(0xCC60A5FA))

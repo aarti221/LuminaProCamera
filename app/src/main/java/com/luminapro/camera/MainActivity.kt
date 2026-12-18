@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,6 +41,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.luminapro.camera.model.CaptureMode
 import com.luminapro.camera.ui.AdaptiveGalleryScreen
+import com.luminapro.camera.ui.AdaptiveRefreshRateManager
 import com.luminapro.camera.ui.CameraScreen
 import com.luminapro.camera.ui.CameraViewModel
 import com.luminapro.camera.ui.ColorGradingEditorScreen
@@ -60,6 +62,21 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: CameraViewModel by viewModels()
     private var isOnCameraHome: Boolean = true
+    private lateinit var refreshRateManager: AdaptiveRefreshRateManager
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (::refreshRateManager.isInitialized) {
+            refreshRateManager.boostTemporarily(1800L)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onDestroy() {
+        if (::refreshRateManager.isInitialized) {
+            refreshRateManager.stop()
+        }
+        super.onDestroy()
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
@@ -80,6 +97,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        refreshRateManager = AdaptiveRefreshRateManager(this) { activeHz, maxHz ->
+            viewModel.onDisplayRefreshRateChanged(activeHz, maxHz)
+        }
+        refreshRateManager.start()
 
         val requiredPermissions = buildList {
             add(Manifest.permission.CAMERA)
@@ -149,15 +170,29 @@ class MainActivity : ComponentActivity() {
                     val selectedMedia by viewModel.selectedGalleryItem.collectAsState()
                     val uiState by viewModel.uiState.collectAsState()
 
-                    // Track active route for Volume-Button Shutter gating
+                    // Track active route for Volume-Button Shutter gating & Adaptive Refresh Rate
                     LaunchedEffect(currentRoute) {
                         isOnCameraHome = (currentRoute == LuminaRoute.CAMERA)
+                        refreshRateManager.boostTemporarily(2000L)
+                    }
+
+                    LaunchedEffect(uiState.refreshRateMode) {
+                        refreshRateManager.setPreferenceMode(uiState.refreshRateMode)
+                    }
+
+                    LaunchedEffect(uiState.isRecordingVideo, uiState.videoFps) {
+                        refreshRateManager.setVideoRecordingState(uiState.isRecordingVideo, uiState.videoFps)
                     }
 
                     // Cinema 9-Blade Launch Animation State (plays once on cold start + replayable from HUD!)
                     var showLaunchOverlay by remember { mutableStateOf(true) }
                     var launchReplayKey by remember { mutableIntStateOf(0) }
                     var hudRevealed by remember { mutableStateOf(false) }
+
+                    LaunchedEffect(showLaunchOverlay, currentRoute) {
+                        val pinHigh = showLaunchOverlay || (currentRoute != LuminaRoute.CAMERA)
+                        refreshRateManager.setPinnedHigh(pinHigh)
+                    }
 
                     // Double Swipe-Back / Double Back Press Exit Guard on Main Camera Home
                     var lastHomeBackMs by remember { mutableLongStateOf(0L) }

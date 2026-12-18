@@ -12,6 +12,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.media.Image
 import android.media.MediaMetadataRetriever
+import android.util.LruCache
 import android.util.Size
 import android.net.Uri
 import android.os.Environment
@@ -38,6 +39,39 @@ data class PortraitSidecarData(
 )
 
 class MediaExportManager(private val context: Context) {
+
+    // Part 10: Memory-Safe LruCache for silky 120Hz Gallery scrolling (up to 32MB)
+    private val thumbnailCache: LruCache<String, Bitmap> = run {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+        val cacheKb = (maxKb / 10).coerceIn(8 * 1024, 32 * 1024)
+        object : LruCache<String, Bitmap>(cacheKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int {
+                return (value.allocationByteCount / 1024).coerceAtLeast(1)
+            }
+        }
+    }
+
+    fun decodeThumbnailCached(uri: Uri, maxDimension: Int = 360): Bitmap? {
+        val key = "img_${uri}_$maxDimension"
+        thumbnailCache.get(key)?.let { cached ->
+            if (!cached.isRecycled) return cached
+            thumbnailCache.remove(key)
+        }
+        val decoded = decodeBitmap(uri, maxDimension = maxDimension) ?: return null
+        thumbnailCache.put(key, decoded)
+        return decoded
+    }
+
+    fun loadVideoThumbnailCached(uri: Uri, targetSize: Int = 360): Bitmap? {
+        val key = "vid_${uri}_$targetSize"
+        thumbnailCache.get(key)?.let { cached ->
+            if (!cached.isRecycled) return cached
+            thumbnailCache.remove(key)
+        }
+        val decoded = loadVideoThumbnail(uri, targetSize = targetSize) ?: return null
+        thumbnailCache.put(key, decoded)
+        return decoded
+    }
 
     private fun timestamp(): String =
         SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
@@ -436,7 +470,7 @@ class MediaExportManager(private val context: Context) {
     }
 
     private fun sidecarKeyFromName(displayName: String): String {
-        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_\-]"), "_")
     }
 
     fun getDisplayNameForUri(uri: Uri): String? {

@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.util.Size
@@ -477,6 +478,115 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _selectedGalleryItem.value = item
     }
 
+    // =========================================================================
+    // PART 10: ADAPTIVE 60 / 90 / 120Hz DISPLAY ENGINE + DSLR 9-POINT AF
+    // =========================================================================
+    fun toggleRefreshRateMode() {
+        val next = if (_uiState.value.refreshRateMode == RefreshRateMode.AUTO_ADAPTIVE) {
+            RefreshRateMode.ECO_60HZ
+        } else {
+            RefreshRateMode.AUTO_ADAPTIVE
+        }
+        _uiState.update { it.copy(refreshRateMode = next) }
+        val maxHz = _uiState.value.maxRefreshRateHz
+        showToast(
+            if (next == RefreshRateMode.AUTO_ADAPTIVE) "Adaptive Display ON (Auto up to ${maxHz}Hz)"
+            else "Display Locked to 60Hz Battery Eco"
+        )
+    }
+
+    fun onDisplayRefreshRateChanged(activeHz: Int, maxSupportedHz: Int) {
+        _uiState.update { s ->
+            if (s.activeRefreshRateHz == activeHz && s.maxRefreshRateHz == maxSupportedHz) s
+            else s.copy(activeRefreshRateHz = activeHz, maxRefreshRateHz = maxSupportedHz)
+        }
+    }
+
+    fun toggleDslrMultiPointAf() {
+        val next = !_uiState.value.dslrAf.enabled
+        _uiState.update {
+            it.copy(
+                dslrAf = it.dslrAf.copy(
+                    enabled = next,
+                    phase = DslrAfPhase.STANDBY,
+                    lockedIndices = emptyList()
+                )
+            )
+        }
+        showToast(if (next) "DSLR 9-Point Multi-AF ON" else "DSLR 9-Point Multi-AF OFF")
+    }
+
+    /**
+     * Combines live GPU 9-point edge contrast energy with ML Kit tracked people boxes
+     * so DSLR AF squares dynamically track whichever subject sits inside the 9-point array!
+     */
+    fun onAfZoneScoresUpdated(rawEdgeScores: FloatArray) {
+        val state = _uiState.value
+        if (!state.dslrAf.enabled || state.isProcessing || state.dslrAf.phase != DslrAfPhase.STANDBY) return
+        if (rawEdgeScores.size < 9) return
+
+        val people = state.trackedPeople
+        val weighted = FloatArray(9)
+        var maxScore = 0.001f
+
+        for (i in 0 until 9) {
+            val pt = DslrAfGrid.POINTS[i]
+            var s = rawEdgeScores[i]
+            // Subtle center cross-type AF sensitivity bias (like a real DSLR center cross sensor)
+            if (pt.isCenterCrossType) s *= 1.14f
+
+            // Strong priority if a detected face/person overlaps this AF point!
+            val hitsPerson = people.any { person ->
+                val b = person.normalizedBox
+                pt.normX >= (b.left - 0.04f) && pt.normX <= (b.right + 0.04f) &&
+                    pt.normY >= (b.top - 0.04f) && pt.normY <= (b.bottom + 0.04f)
+            }
+            if (hitsPerson) {
+                s = max(s * 1.9f, 45f)
+            }
+            weighted[i] = s
+            if (s > maxScore) maxScore = s
+        }
+
+        // Select 1 to 3 winning subject points within 76% of the peak focus contrast
+        val winners = if (maxScore < 4.5f) {
+            listOf(4)
+        } else {
+            val threshold = maxScore * 0.76f
+            (0 until 9)
+                .filter { weighted[it] >= threshold }
+                .sortedByDescending { weighted[it] }
+                .take(3)
+                .ifEmpty { listOf(4) }
+        }
+
+        if (winners != state.dslrAf.trackedIndices) {
+            _uiState.update { it.copy(dslrAf = it.dslrAf.copy(trackedIndices = winners)) }
+        }
+    }
+
+    private fun computeUnionRectForAfPoints(indices: List<Int>): RectF {
+        val valid = indices.ifEmpty { listOf(4) }.mapNotNull { idx -> DslrAfGrid.POINTS.getOrNull(idx) }
+        if (valid.isEmpty()) return RectF(0.42f, 0.42f, 0.58f, 0.58f)
+        var minX = 1f
+        var minY = 1f
+        var maxX = 0f
+        var maxY = 0f
+        for (p in valid) {
+            if (p.normX < minX) minX = p.normX
+            if (p.normY < minY) minY = p.normY
+            if (p.normX > maxX) maxX = p.normX
+            if (p.normY > maxY) maxY = p.normY
+        }
+        val pad = 0.07f
+        return RectF(
+            (minX - pad).coerceIn(0.05f, 0.90f),
+            (minY - pad).coerceIn(0.05f, 0.90f),
+            (maxX + pad).coerceIn(0.10f, 0.95f),
+            (maxY + pad).coerceIn(0.10f, 0.95f)
+        )
+    }
+
     fun updateManualParams(params: ProManualParams) {
         evSwipeFloatAccumulator = params.evCompensation.toFloat()
         _uiState.update {
@@ -690,16 +800,74 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var isDslrFocusingNow: Boolean = false
+
     fun onShutterPressed() {
         val state = _uiState.value
-        if (state.isProcessing) return
+        if (state.isProcessing || isDslrFocusingNow) return
 
-        when (state.mode) {
-            CaptureMode.CINEMATIC_VIDEO -> toggleVideoRecording()
+        if (state.mode == CaptureMode.CINEMATIC_VIDEO) {
+            toggleVideoRecording()
+            return
+        }
+
+        val shouldRunDslrMultiAf = state.dslrAf.enabled &&
+            !state.focusExposure.isAeAfLocked &&
+            state.manualParams.manualFocusDistance == null
+
+        if (shouldRunDslrMultiAf) {
+            isDslrFocusingNow = true
+            viewModelScope.launch {
+                try {
+                    val activePts = _uiState.value.dslrAf.trackedIndices.ifEmpty { listOf(4) }
+                    _uiState.update {
+                        it.copy(
+                            dslrAf = it.dslrAf.copy(
+                                phase = DslrAfPhase.SCANNING,
+                                lockedIndices = emptyList()
+                            )
+                        )
+                    }
+                    val unionBox = computeUnionRectForAfPoints(activePts)
+                    cameraController.triggerMultiPointAfAndAwaitLock(unionBox, timeoutMs = 240L)
+
+                    // Flash ONLY the locked subject AF square(s) bright Mint Green!
+                    _uiState.update {
+                        it.copy(
+                            dslrAf = it.dslrAf.copy(
+                                phase = DslrAfPhase.LOCKED,
+                                lockedIndices = activePts,
+                                lockPulseId = it.dslrAf.lockPulseId + 1L
+                            )
+                        )
+                    }
+                    delay(130L)
+                } finally {
+                    isDslrFocusingNow = false
+                }
+                dispatchPhotoCapture(_uiState.value.mode)
+                delay(420L)
+                _uiState.update {
+                    it.copy(
+                        dslrAf = it.dslrAf.copy(
+                            phase = DslrAfPhase.STANDBY,
+                            lockedIndices = emptyList()
+                        )
+                    )
+                }
+            }
+        } else {
+            dispatchPhotoCapture(state.mode)
+        }
+    }
+
+    private fun dispatchPhotoCapture(mode: CaptureMode) {
+        when (mode) {
             CaptureMode.NIGHT -> runNightModeCapture()
             CaptureMode.SUPER_RES_8K -> runFullSensorHdrSuperResCapture()
             CaptureMode.PORTRAIT_8F -> runPortrait8FrameCapture()
             CaptureMode.PHOTO, CaptureMode.PRO -> runSingleOrRawCapture()
+            CaptureMode.CINEMATIC_VIDEO -> toggleVideoRecording()
         }
     }
 

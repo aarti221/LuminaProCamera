@@ -2,6 +2,7 @@ package com.luminapro.camera.model
 
 import android.graphics.RectF
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 
 enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
@@ -36,6 +37,7 @@ enum class VideoResolution(val label: String, val width: Int, val height: Int) {
     UHD_4K("4K", 3840, 2160)
 }
 
+@Immutable
 data class CameraLensOption(
     val id: String,
     val cameraId: String,
@@ -84,6 +86,53 @@ enum class ProDialParam(val shortLabel: String, val fullLabel: String) {
     FOCUS("MF", "Focus")
 }
 
+// Part 10: Adaptive Display Refresh Rate Modes (Auto 60 / 90 / 120Hz vs 60Hz Battery Eco)
+enum class RefreshRateMode(val label: String, val fullLabel: String) {
+    AUTO_ADAPTIVE("AUTO 120Hz", "Adaptive up to 120Hz"),
+    ECO_60HZ("60Hz ECO", "60Hz Battery Saver")
+}
+
+// Part 10: DSLR 9-Point Multi-Point Autofocus Array
+enum class DslrAfPhase {
+    STANDBY,
+    SCANNING,
+    LOCKED
+}
+
+@Immutable
+data class DslrAfPoint(
+    val index: Int,
+    val normX: Float,
+    val normY: Float,
+    val isCenterCrossType: Boolean = false
+)
+
+/**
+ * Classic Canon/Nikon 9-Point DSLR AF Diamond-Grid Geometry across the central rule-of-thirds zone.
+ */
+object DslrAfGrid {
+    val POINTS: List<DslrAfPoint> = listOf(
+        DslrAfPoint(0, 0.36f, 0.38f, false),
+        DslrAfPoint(1, 0.50f, 0.35f, false),
+        DslrAfPoint(2, 0.64f, 0.38f, false),
+        DslrAfPoint(3, 0.33f, 0.50f, false),
+        DslrAfPoint(4, 0.50f, 0.50f, true),
+        DslrAfPoint(5, 0.67f, 0.50f, false),
+        DslrAfPoint(6, 0.36f, 0.62f, false),
+        DslrAfPoint(7, 0.50f, 0.65f, false),
+        DslrAfPoint(8, 0.64f, 0.62f, false)
+    )
+}
+
+@Immutable
+data class DslrAfState(
+    val enabled: Boolean = true,
+    val phase: DslrAfPhase = DslrAfPhase.STANDBY,
+    val trackedIndices: List<Int> = listOf(4),
+    val lockedIndices: List<Int> = emptyList(),
+    val lockPulseId: Long = 0L
+)
+
 enum class ColorProfile(val label: String, val lutIndex: Int) {
     APPLE_NATURAL("Apple Natural", 0),
     LEICA_VIBRANT("Leica Vibrant", 1),
@@ -119,6 +168,7 @@ enum class FocusStatus(val label: String) {
     FAILED("AF SEARCH")
 }
 
+@Immutable
 data class HistogramData(
     val red: FloatArray = FloatArray(64),
     val green: FloatArray = FloatArray(64),
@@ -138,6 +188,7 @@ data class HistogramData(
     override fun hashCode(): Int = luma.contentHashCode()
 }
 
+@Immutable
 data class GpuPreviewConfig(
     val lutPreset: Int = 1,
     val logToRec709Assist: Boolean = false,
@@ -148,9 +199,11 @@ data class GpuPreviewConfig(
     val zebraThreshold: Float = 0.94f,
     val histogramEnabled: Boolean = true,
     val liveLutEnabled: Boolean = true,
-    val nightPreviewBoost: Float = 0f
+    val nightPreviewBoost: Float = 0f,
+    val dslrAfScanEnabled: Boolean = true
 )
 
+@Immutable
 data class FocusExposureState(
     val normalizedX: Float = 0.5f,
     val normalizedY: Float = 0.5f,
@@ -179,6 +232,7 @@ data class FocusExposureState(
         } else 0.5f
 }
 
+@Immutable
 data class ProManualParams(
     val exposureMode: ExposurePriorityMode = ExposurePriorityMode.AUTO,
     val iso: Int = 200,
@@ -192,6 +246,7 @@ data class ProManualParams(
         get() = exposureMode == ExposurePriorityMode.AUTO
 }
 
+@Immutable
 data class ColorGradeParams(
     val exposure: Float = 0f,
     val contrast: Float = 0f,
@@ -206,12 +261,14 @@ data class ColorGradeParams(
     val profile: ColorProfile = ColorProfile.APPLE_NATURAL
 )
 
+@Immutable
 data class TrackedPerson(
     val trackingId: Int,
     val normalizedBox: RectF,
     val isLocked: Boolean = false
 )
 
+@Immutable
 data class CompositionMetrics(
     val score: Int = 0,
     val horizonRollDeg: Float = 0f,
@@ -219,6 +276,7 @@ data class CompositionMetrics(
     val isOptimal: Boolean = false
 )
 
+@Immutable
 data class GalleryMediaItem(
     val uri: Uri,
     val displayName: String,
@@ -230,6 +288,7 @@ data class GalleryMediaItem(
     val durationMs: Long = 0L
 )
 
+@Immutable
 data class HardwareCapabilities(
     val hardwareLevelName: String = "Checking...",
     val activeCameraId: String = "0",
@@ -262,6 +321,7 @@ data class HardwareCapabilities(
     val evStep: Float = 1f / 3f
 )
 
+@Immutable
 data class CameraUiState(
     val mode: CaptureMode = CaptureMode.PHOTO,
     val outputFormat: OutputFormat = OutputFormat.JPEG,
@@ -292,6 +352,10 @@ data class CameraUiState(
     val showProDrawer: Boolean = false,
     val showTopToolsDrawer: Boolean = false,
     val hudStyle: HudStyle = HudStyle.LUMINA_HYBRID,
+    val refreshRateMode: RefreshRateMode = RefreshRateMode.AUTO_ADAPTIVE,
+    val activeRefreshRateHz: Int = 60,
+    val maxRefreshRateHz: Int = 60,
+    val dslrAf: DslrAfState = DslrAfState(),
     val showHistogram: Boolean = true,
     val focusPeakingEnabled: Boolean = false,
     val peakingColor: PeakingColor = PeakingColor.RED,
@@ -329,7 +393,8 @@ data class CameraUiState(
             zebrasEnabled = zebrasEnabled,
             histogramEnabled = showHistogram,
             liveLutEnabled = liveLutPreviewEnabled,
-            nightPreviewBoost = gpuBoost
+            nightPreviewBoost = gpuBoost,
+            dslrAfScanEnabled = dslrAf.enabled && mode != CaptureMode.CINEMATIC_VIDEO
         )
     }
 }

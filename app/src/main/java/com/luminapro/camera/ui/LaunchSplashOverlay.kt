@@ -203,6 +203,8 @@ fun LaunchSplashOverlay(
                     },
                 contentAlignment = Alignment.Center
             ) {
+                val clipCirclePath = remember { Path() }
+                val bladeReusePath = remember { Path() }
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val cx = size.width * 0.5f
                     val cy = size.height * 0.5f
@@ -247,10 +249,9 @@ fun LaunchSplashOverlay(
                     drawCircle(color = LeicaRed, radius = 5.5f, center = dotCenter)
 
                     // Clip 9-Blade Mechanical Iris inside inner optical element
-                    val clipCircle = Path().apply {
-                        addOval(Rect(cx - innerR, cy - innerR, cx + innerR, cy + innerR))
-                    }
-                    clipPath(clipCircle) {
+                    clipCirclePath.reset()
+                    clipCirclePath.addOval(Rect(cx - innerR, cy - innerR, cx + innerR, cy + innerR))
+                    clipPath(clipCirclePath) {
                         // Deep optical lens dark core
                         drawCircle(
                             brush = Brush.radialGradient(
@@ -270,16 +271,15 @@ fun LaunchSplashOverlay(
                             rotate(degrees = i * 40f, pivot = Offset(cx, cy)) {
                                 val pivot = Offset(cx, cy - innerR * 0.86f)
                                 rotate(degrees = bladeAngle.value, pivot = pivot) {
-                                    val bladePath = Path().apply {
-                                        moveTo(cx, cy - innerR * 0.98f)
-                                        lineTo(cx + innerR * 1.10f, cy - innerR * 0.42f)
-                                        lineTo(cx + innerR * 0.56f, cy + innerR * 0.20f)
-                                        lineTo(cx - innerR * 0.08f, cy + innerR * 0.04f)
-                                        close()
-                                    }
-                                    drawPath(bladePath, brush = bladeBrush)
+                                    bladeReusePath.reset()
+                                    bladeReusePath.moveTo(cx, cy - innerR * 0.98f)
+                                    bladeReusePath.lineTo(cx + innerR * 1.10f, cy - innerR * 0.42f)
+                                    bladeReusePath.lineTo(cx + innerR * 0.56f, cy + innerR * 0.20f)
+                                    bladeReusePath.lineTo(cx - innerR * 0.08f, cy + innerR * 0.04f)
+                                    bladeReusePath.close()
+                                    drawPath(bladeReusePath, brush = bladeBrush)
                                     drawPath(
-                                        bladePath,
+                                        bladeReusePath,
                                         color = Color.White.copy(alpha = 0.24f),
                                         style = Stroke(width = 1.4f)
                                     )

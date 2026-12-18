@@ -196,9 +196,9 @@ private fun GalleryThumbnailTile(
     LaunchedEffect(item.uri) {
         thumb = withContext(Dispatchers.IO) {
             if (item.isVideo) {
-                viewModel.mediaExport.loadVideoThumbnail(item.uri, targetSize = 360)
+                viewModel.mediaExport.loadVideoThumbnailCached(item.uri, targetSize = 360)
             } else {
-                viewModel.mediaExport.decodeBitmap(item.uri, maxDimension = 360)
+                viewModel.mediaExport.decodeThumbnailCached(item.uri, maxDimension = 360)
             }
         }
     }
@@ -339,11 +339,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()

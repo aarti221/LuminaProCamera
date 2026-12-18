@@ -13,7 +13,10 @@ import android.util.Log
 import android.util.Size
 import com.luminapro.camera.model.GpuPreviewConfig
 import com.luminapro.camera.model.HistogramData
+import com.luminapro.camera.model.DslrAfGrid
 import com.luminapro.camera.model.PeakingColor
+import com.luminapro.camera.ui.AdaptiveRefreshRateManager
+import kotlin.math.abs
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -44,6 +47,10 @@ class ProGpuViewfinderView(context: Context) : GLSurfaceView(context) {
 
     fun setAnalysisEnabled(enabled: Boolean) {
         renderer.setAnalysisEnabled(enabled)
+    }
+
+    fun setCameraStreamFpsHint(fps: Float) {
+        AdaptiveRefreshRateManager.setCameraSurfaceFrameRateHint(holder?.surface, fps)
     }
 
     fun releaseRenderer() {
@@ -276,6 +283,7 @@ void main() {
 
     var onSurfaceTextureReady: ((SurfaceTexture) -> Unit)? = null
     var onHistogramReady: ((HistogramData) -> Unit)? = null
+    var onAfZoneScoresReady: ((FloatArray) -> Unit)? = null
     var onAnalysisFrameReady: ((Bitmap) -> Unit)? = null
 
     @Volatile
@@ -452,7 +460,7 @@ void main() {
 
         // 2. Throttled (~5 Hz) Zero-Stall 160x120 Offscreen FBO Readback -> Live RGB Histogram + AI Frame
         val now = System.currentTimeMillis()
-        if (fboId != 0 && (cfg.histogramEnabled || analysisEnabled) && (now - lastReadbackMs >= 200L)) {
+        if (fboId != 0 && (cfg.histogramEnabled || cfg.dslrAfScanEnabled || analysisEnabled) && (now - lastReadbackMs >= 180L)) {
             lastReadbackMs = now
             performCompactFboReadback(cfg)
         }
@@ -485,6 +493,11 @@ void main() {
         if (cfg.histogramEnabled) {
             val hist = computeHistogramFromRgba(readbackBytes, FBO_W * FBO_H)
             onHistogramReady?.invoke(hist)
+        }
+
+        if (cfg.dslrAfScanEnabled && onAfZoneScoresReady != null) {
+            val afScores = computeDslr9PointFocusScores(readbackBytes)
+            onAfZoneScoresReady?.invoke(afScores)
         }
 
         if (analysisEnabled && onAnalysisFrameReady != null) {
@@ -547,6 +560,54 @@ void main() {
             highlightClipPercent = (clippedHigh * 100f) / denom,
             shadowCrushPercent = (crushedLow * 100f) / denom
         )
+    }
+
+
+    private fun sampleFboLuma(buf: ByteBuffer, x: Int, y: Int): Int {
+        val cx = x.coerceIn(0, FBO_W - 1)
+        val cy = y.coerceIn(0, FBO_H - 1)
+        val idx = (cy * FBO_W + cx) shl 2
+        val r = buf.get(idx).toInt() and 0xFF
+        val g = buf.get(idx + 1).toInt() and 0xFF
+        val b = buf.get(idx + 2).toInt() and 0xFF
+        return (77 * r + 150 * g + 29 * b) shr 8
+    }
+
+    /**
+     * Evaluates local high-frequency edge contrast & texture energy at all 9 DSLR AF points
+     * directly on the 160x120 GPU FBO readback buffer (sub-millisecond, zero Bitmap allocation!).
+     */
+    private fun computeDslr9PointFocusScores(buf: ByteBuffer): FloatArray {
+        val scores = FloatArray(9)
+        val halfPatchW = 9
+        val halfPatchH = 7
+
+        for (pIdx in 0 until 9) {
+            val pt = DslrAfGrid.POINTS[pIdx]
+            val cx = (pt.normX * FBO_W).toInt().coerceIn(halfPatchW + 1, FBO_W - halfPatchW - 2)
+            val cy = (pt.normY * FBO_H).toInt().coerceIn(halfPatchH + 1, FBO_H - halfPatchH - 2)
+
+            var edgeEnergy = 0L
+            var samples = 0
+            var y = cy - halfPatchH
+            while (y <= cy + halfPatchH) {
+                var x = cx - halfPatchW
+                while (x <= cx + halfPatchW) {
+                    val lLeft = sampleFboLuma(buf, x - 1, y)
+                    val lRight = sampleFboLuma(buf, x + 1, y)
+                    val lUp = sampleFboLuma(buf, x, y - 1)
+                    val lDown = sampleFboLuma(buf, x, y + 1)
+                    val gx = abs(lRight - lLeft)
+                    val gy = abs(lDown - lUp)
+                    edgeEnergy += (gx + gy).toLong()
+                    samples++
+                    x += 2
+                }
+                y += 2
+            }
+            scores[pIdx] = if (samples > 0) (edgeEnergy.toFloat() / samples.toFloat()) else 0f
+        }
+        return scores
     }
 
     private fun drawQuad(

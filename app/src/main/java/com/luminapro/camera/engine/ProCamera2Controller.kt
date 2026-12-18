@@ -137,6 +137,8 @@ class ProCamera2Controller(private val context: Context) {
     private var isSpotAfActive: Boolean = false
     private var isActivelyDraggingEv: Boolean = false
     private var pendingAeLockAfterFocus: Boolean = false
+    @Volatile
+    private var multiPointAfLockDeferred: CompletableDeferred<Boolean>? = null
     private var lastTelemetryDispatchMs: Long = 0L
 
     // Real-time metered scene exposure from repeating Camera2 preview (used for exact HDR shutter bracketing!)
@@ -167,6 +169,17 @@ class ProCamera2Controller(private val context: Context) {
             if (iso != null && iso > 0) lastMeteredIso = iso
             if (expNs != null && expNs > 0L) lastMeteredExposureNs = expNs
             if (focusDiopter != null && focusDiopter >= 0f) lastMeteredFocusDiopter = focusDiopter
+
+            val mpDeferred = multiPointAfLockDeferred
+            if (mpDeferred != null && !mpDeferred.isCompleted) {
+                val mpSettled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                if (mpSettled) {
+                    multiPointAfLockDeferred = null
+                    mpDeferred.complete(afState != CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)
+                }
+            }
 
             if (pendingAeLockAfterFocus && isAeAfLocked && !isActivelyDraggingEv) {
                 val settled = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
@@ -833,6 +846,56 @@ class ProCamera2Controller(private val context: Context) {
             } catch (_: Exception) {
             }
         }
+    }
+
+
+    /**
+     * Part 10: DSLR 9-Point Multi-Point Hardware AF Lock.
+     * Targets Camera2's CONTROL_AF_REGIONS & CONTROL_AE_REGIONS onto the exact union box
+     * of the winning DSLR AF points and awaits hardware AF confirmation (bounded by timeoutMs).
+     */
+    suspend fun triggerMultiPointAfAndAwaitLock(
+        subjectUnionNormBox: RectF,
+        timeoutMs: Long = 260L
+    ): Boolean {
+        val handler = bgHandler ?: return true
+        val session = captureSession ?: return true
+        val builder = previewBuilder ?: return true
+
+        val boxFraction = max(subjectUnionNormBox.width(), subjectUnionNormBox.height()).coerceIn(0.14f, 0.36f)
+        val region = mapNormalizedPointToSensorRect(
+            subjectUnionNormBox.centerX(),
+            subjectUnionNormBox.centerY(),
+            boxFraction = boxFraction
+        ) ?: return true
+
+        val lockDeferred = CompletableDeferred<Boolean>()
+        multiPointAfLockDeferred = lockDeferred
+
+        handler.post {
+            cancelFocusTimers()
+            isSpotAfActive = true
+            currentAfRegion = region
+            try {
+                applyActiveControlsToBuilder(builder, isVideo = false)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                session.capture(builder.build(), repeatingCaptureCallback, handler)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                scheduleReturnToContinuousAf(3200L)
+            } catch (_: Exception) {
+                multiPointAfLockDeferred = null
+                lockDeferred.complete(true)
+            }
+        }
+
+        val locked = withTimeoutOrNull(timeoutMs) { lockDeferred.await() }
+        if (multiPointAfLockDeferred === lockDeferred) {
+            multiPointAfLockDeferred = null
+        }
+        return locked ?: true
     }
 
     fun triggerAeAfLock(nx: Float, ny: Float) {
