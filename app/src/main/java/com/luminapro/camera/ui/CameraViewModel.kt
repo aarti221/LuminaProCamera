@@ -70,6 +70,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var recordingVuJob: Job? = null
     private var timelapseTimerJob: Job? = null
     private var selfTimerJob: Job? = null
+    private var burstCaptureJob: Job? = null
     private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var onPreviewGeometryReady: ((Size, Int) -> Unit)? = null
@@ -172,6 +173,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (mode == CaptureMode.CINEMATIC_VIDEO) {
             refreshMicrophones()
             if (!stateNow.isRecordingVideo) startAudioPreviewMeter()
+            applyCinemaShutterAngleIfNeeded(stateNow.cinemaShutterAngle, stateNow.videoFps)
         } else {
             stopAudioPreviewMeter()
         }
@@ -378,6 +380,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         val nextFps = if (wants60) 60 else 30
         _uiState.update { it.copy(videoFps = nextFps) }
+        if (_uiState.value.mode == CaptureMode.CINEMATIC_VIDEO) {
+            applyCinemaShutterAngleIfNeeded(_uiState.value.cinemaShutterAngle, nextFps)
+        }
         persistSettingsNow()
         showToast("Video Frame Rate: ${nextFps}fps")
     }
@@ -557,9 +562,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopAudioPreviewMeter() {
-        selfTimerJob?.cancel()
-        timelapseTimerJob?.cancel()
-        persistSettingsNow()
         audioMeterManager.stopPreviewMetering()
         _uiState.update { it.copy(audioMeter = AudioMeterState()) }
     }
@@ -750,9 +752,128 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleHistogram() {
-        val next = !_uiState.value.showHistogram
-        _uiState.update { it.copy(showHistogram = next) }
+        cycleCinemaScopeMode()
+    }
+
+    // =========================================================================
+    // PART 14: BROADCAST SCOPES + ANAMORPHIC DESQUEEZE + 180° SHUTTER ANGLE + BURST
+    // =========================================================================
+    fun cycleCinemaScopeMode() {
+        val entries = CinemaScopeMode.entries
+        val next = entries[(_uiState.value.scopeMode.ordinal + 1) % entries.size]
+        _uiState.update {
+            it.copy(
+                scopeMode = next,
+                showHistogram = (next != CinemaScopeMode.OFF)
+            )
+        }
         persistSettingsNow()
+        showToast("Scope: ${next.label}")
+    }
+
+    fun onLiveWaveformUpdated(wave: WaveformData) {
+        _uiState.update { it.copy(waveform = wave) }
+    }
+
+    fun onLiveVectorscopeUpdated(vec: VectorscopeData) {
+        _uiState.update { it.copy(vectorscope = vec) }
+    }
+
+    fun cycleAnamorphicMode() {
+        val entries = AnamorphicMode.entries
+        val next = entries[(_uiState.value.anamorphicMode.ordinal + 1) % entries.size]
+        _uiState.update { it.copy(anamorphicMode = next) }
+        persistSettingsNow()
+        showToast("Anamorphic Desqueeze: ${next.label}")
+    }
+
+    fun cycleCinemaShutterAngle() {
+        val entries = CinemaShutterAngle.entries
+        val next = entries[(_uiState.value.cinemaShutterAngle.ordinal + 1) % entries.size]
+        _uiState.update { it.copy(cinemaShutterAngle = next) }
+        applyCinemaShutterAngleIfNeeded(next, _uiState.value.videoFps)
+        persistSettingsNow()
+        val ns = next.shutterNsForFps(_uiState.value.videoFps)
+        val desc = if (ns != null) {
+            val denom = (1_000_000_000.0 / ns.coerceAtLeast(1L)).roundToInt()
+            "Shutter Angle: ${next.label} (1/${denom}s @ ${_uiState.value.videoFps}fps)"
+        } else {
+            "Cinema Shutter Angle: AUTO"
+        }
+        showToast(desc)
+    }
+
+    private fun applyCinemaShutterAngleIfNeeded(angle: CinemaShutterAngle, fps: Int) {
+        val caps = _uiState.value.capabilities
+        if (!caps.supportsManualExposureBracket) return
+        val targetNs = angle.shutterNsForFps(fps)
+        val current = _uiState.value.manualParams
+        if (targetNs != null) {
+            val clampedNs = targetNs.coerceIn(caps.exposureRangeNsMin, caps.exposureRangeNsMax)
+            val seededIso = _uiState.value.focusExposure.liveIso ?: current.iso
+            updateManualParams(
+                current.copy(
+                    exposureMode = ExposurePriorityMode.SHUTTER_PRIORITY,
+                    shutterSpeedNs = clampedNs,
+                    iso = seededIso
+                )
+            )
+        } else if (current.exposureMode == ExposurePriorityMode.SHUTTER_PRIORITY) {
+            updateManualParams(current.copy(exposureMode = ExposurePriorityMode.AUTO))
+        }
+    }
+
+    fun startHoldBurstCapture() {
+        val state = _uiState.value
+        if (state.isProcessing || state.isBurstCapturing || state.isRecordingVideo || state.isRecordingTimelapse) return
+        if (state.mode != CaptureMode.PHOTO && state.mode != CaptureMode.PRO) return
+
+        _uiState.update { it.copy(isBurstCapturing = true, burstCaptureCount = 0) }
+        burstCaptureJob?.cancel()
+        burstCaptureJob = viewModelScope.launch(Dispatchers.Default) {
+            var count = 0
+            var lastUri: Uri? = null
+            try {
+                while (isActive && _uiState.value.isBurstCapturing && count < 20) {
+                    val bmp = cameraController.captureSingleFastBurstFrame(maxDecodeDimension = 2600)
+                    if (bmp != null) {
+                        count++
+                        _uiState.update { it.copy(burstCaptureCount = count) }
+                        val graded = applyColorProfile(bmp, _uiState.value.colorProfile)
+                        val saved = mediaExport.saveBitmap(
+                            bitmap = graded,
+                            format = OutputFormat.JPEG,
+                            prefix = String.format("LUMINA_BURST_%02d", count)
+                        )
+                        if (saved != null) lastUri = saved
+                        if (graded !== bmp) graded.recycle()
+                        bmp.recycle()
+                    } else {
+                        delay(80L)
+                    }
+                }
+            } finally {
+                val finalCount = count
+                _uiState.update {
+                    it.copy(
+                        isBurstCapturing = false,
+                        burstCaptureCount = 0,
+                        lastSavedUri = lastUri ?: it.lastSavedUri
+                    )
+                }
+                if (finalCount > 0) {
+                    refreshGallery()
+                    withContext(Dispatchers.Main) {
+                        showToast("Saved High-Speed Burst ($finalCount photos)!")
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopHoldBurstCapture() {
+        if (!_uiState.value.isBurstCapturing) return
+        _uiState.update { it.copy(isBurstCapturing = false) }
     }
 
     fun toggleLogToRec709Assist() {
@@ -815,10 +936,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 hudStyle = next,
+                scopeMode = when (next) {
+                    HudStyle.APPLE_CLEAN -> CinemaScopeMode.OFF
+                    HudStyle.BLACKMAGIC_CINE -> if (it.scopeMode == CinemaScopeMode.OFF) CinemaScopeMode.LUMA_WAVEFORM else it.scopeMode
+                    HudStyle.LUMINA_HYBRID -> it.scopeMode
+                },
                 showHistogram = when (next) {
                     HudStyle.APPLE_CLEAN -> false
                     HudStyle.BLACKMAGIC_CINE -> true
-                    HudStyle.LUMINA_HYBRID -> it.showHistogram
+                    HudStyle.LUMINA_HYBRID -> it.scopeMode != CinemaScopeMode.OFF
                 }
             )
         }
@@ -2126,8 +2252,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val customStrength = _uiState.value.customLutStrength
         val applyBuiltIn = (profile != ColorProfile.APPLE_NATURAL)
         val applyCustom = (customLut != null && customStrength > 0.01f)
+        val anamorphicFactor = _uiState.value.anamorphicMode.squeezeFactor
+        val applyAnamorphic = anamorphicFactor > 1.02f
         val applyBorder = (_uiState.value.filmBorderStyle != FilmBorderStyle.OFF)
-        if (!applyBuiltIn && !applyCustom && !applyBorder) return src
+        if (!applyBuiltIn && !applyCustom && !applyAnamorphic && !applyBorder) return src
 
         var stage = src
         if (applyBuiltIn) {
@@ -2160,6 +2288,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
             if (stage !== src) stage.recycle()
             stage = lutDst
+        }
+        if (applyAnamorphic) {
+            val outW = stage.width
+            val outH = ((stage.height.toFloat() / anamorphicFactor).roundToInt()).coerceAtLeast(64)
+            val desqueezed = Bitmap.createScaledBitmap(stage, outW, outH, true)
+            if (desqueezed !== stage && stage !== src) stage.recycle()
+            stage = desqueezed
         }
         val borderStyle = _uiState.value.filmBorderStyle
         if (borderStyle != FilmBorderStyle.OFF) {
@@ -2225,6 +2360,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        selfTimerJob?.cancel()
+        timelapseTimerJob?.cancel()
+        burstCaptureJob?.cancel()
+        persistSettingsNow()
         audioMeterManager.stopPreviewMetering()
         cameraController.closeCamera()
         cameraController.stopBackgroundThread()

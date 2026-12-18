@@ -44,6 +44,64 @@ data class CustomPresetSummary(
     val isUserSaved: Boolean
 )
 
+// Part 14: Broadcast Cinema Scopes, Anamorphic Desqueeze & 180° Shutter Angle
+enum class CinemaScopeMode(val label: String, val shortTag: String) {
+    OFF("Scopes OFF", "OFF"),
+    RGB_HISTOGRAM("RGB Histogram", "HIST"),
+    LUMA_WAVEFORM("Luma Waveform", "WAVE"),
+    CHROMA_VECTORSCOPE("Vectorscope", "VECT")
+}
+
+enum class AnamorphicMode(val label: String, val shortTag: String, val squeezeFactor: Float) {
+    OFF("Anamorphic OFF", "1.0x", 1.0f),
+    X1_33("1.33x Scope", "1.33x", 1.33f),
+    X1_55("1.55x Ultra", "1.55x", 1.55f)
+}
+
+enum class CinemaShutterAngle(val label: String, val degrees: Int) {
+    AUTO("AUTO", 0),
+    DEG_90("90°", 90),
+    DEG_180("180°", 180),
+    DEG_270("270°", 270),
+    DEG_360("360°", 360);
+
+    fun shutterNsForFps(fps: Int): Long? {
+        if (degrees <= 0) return null
+        val safeFps = fps.coerceAtLeast(1).toDouble()
+        val frac = degrees.toDouble() / 360.0
+        return ((1_000_000_000.0 / safeFps) * frac).toLong().coerceAtLeast(250_000L)
+    }
+}
+
+@Immutable
+data class WaveformData(
+    val columns: Int = 48,
+    val rows: Int = 24,
+    // Flattened rows*columns normalized intensity (row 0 = bottom 0 IRE, row rows-1 = top 100 IRE)
+    val grid: FloatArray = FloatArray(48 * 24)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is WaveformData) return false
+        return columns == other.columns && rows == other.rows && grid.contentEquals(other.grid)
+    }
+    override fun hashCode(): Int = grid.contentHashCode()
+}
+
+@Immutable
+data class VectorscopeData(
+    val bins: Int = 32,
+    // Flattened bins*bins normalized chrominance density (x = Cb 0..31, y = Cr 0..31)
+    val grid: FloatArray = FloatArray(32 * 32)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is VectorscopeData) return false
+        return bins == other.bins && grid.contentEquals(other.grid)
+    }
+    override fun hashCode(): Int = grid.contentHashCode()
+}
+
 enum class NightProfile(val label: String, val frameCount: Int, val maxShutterMs: Long) {
     HANDHELD_12F("12F Handheld", 12, 125L),
     DEEP_NIGHT_16F("16F Deep Night", 16, 166L),
@@ -260,7 +318,9 @@ data class GpuPreviewConfig(
     val nightPreviewBoost: Float = 0f,
     val dslrAfScanEnabled: Boolean = true,
     val falseColorEnabled: Boolean = false,
-    val customLutStrength: Float = 1.0f
+    val customLutStrength: Float = 1.0f,
+    val scopeMode: CinemaScopeMode = CinemaScopeMode.RGB_HISTOGRAM,
+    val anamorphicFactor: Float = 1.0f
 )
 
 @Immutable
@@ -441,7 +501,15 @@ data class CameraUiState(
     val filmBorderStyle: FilmBorderStyle = FilmBorderStyle.OFF,
     val activePresetSlot: Int? = null,
     val customPresets: List<CustomPresetSummary> = emptyList(),
+    // Part 14: Cinema Scopes, Anamorphic Desqueeze, 180° Shutter Angle & Hold-to-Shoot Burst
+    val scopeMode: CinemaScopeMode = CinemaScopeMode.RGB_HISTOGRAM,
+    val anamorphicMode: AnamorphicMode = AnamorphicMode.OFF,
+    val cinemaShutterAngle: CinemaShutterAngle = CinemaShutterAngle.AUTO,
+    val isBurstCapturing: Boolean = false,
+    val burstCaptureCount: Int = 0,
     val histogram: HistogramData = HistogramData(),
+    val waveform: WaveformData = WaveformData(),
+    val vectorscope: VectorscopeData = VectorscopeData(),
     val manualParams: ProManualParams = ProManualParams(),
     val focusExposure: FocusExposureState = FocusExposureState(),
     val trackedPeople: List<TrackedPerson> = emptyList(),
@@ -471,12 +539,14 @@ data class CameraUiState(
             focusPeakingEnabled = focusPeakingEnabled,
             peakingColor = peakingColor,
             zebrasEnabled = zebrasEnabled,
-            histogramEnabled = showHistogram,
+            histogramEnabled = (scopeMode != CinemaScopeMode.OFF) || (manualParams.exposureMode == ExposurePriorityMode.SHUTTER_PRIORITY || manualParams.exposureMode == ExposurePriorityMode.ISO_PRIORITY),
             liveLutEnabled = liveLutPreviewEnabled,
             nightPreviewBoost = gpuBoost,
             dslrAfScanEnabled = dslrAf.enabled && mode != CaptureMode.CINEMATIC_VIDEO && mode != CaptureMode.TIMELAPSE,
             falseColorEnabled = falseColorEnabled,
-            customLutStrength = customLutStrength
+            customLutStrength = customLutStrength,
+            scopeMode = scopeMode,
+            anamorphicFactor = anamorphicMode.squeezeFactor
         )
     }
 }

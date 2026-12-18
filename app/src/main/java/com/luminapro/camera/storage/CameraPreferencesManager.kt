@@ -70,6 +70,9 @@ class CameraPreferencesManager(context: Context) {
             putString("filmBorderStyle", state.filmBorderStyle.name)
             putString("activeCustomLutId", state.activeCustomLut?.id ?: "")
             putFloat("customLutStrength", state.customLutStrength)
+            putString("scopeMode", state.scopeMode.name)
+            putString("anamorphicMode", state.anamorphicMode.name)
+            putString("cinemaShutterAngle", state.cinemaShutterAngle.name)
             apply()
         }
     }
@@ -89,6 +92,9 @@ class CameraPreferencesManager(context: Context) {
         val selfTimer = enumOrDefault(prefs.getString("selfTimer", null), base.selfTimer)
         val tlInterval = enumOrDefault(prefs.getString("timelapseInterval", null), base.timelapseInterval)
         val filmBorder = enumOrDefault(prefs.getString("filmBorderStyle", null), base.filmBorderStyle)
+        val scopeMode = enumOrDefault(prefs.getString("scopeMode", null), base.scopeMode)
+        val anamorphicMode = enumOrDefault(prefs.getString("anamorphicMode", null), base.anamorphicMode)
+        val cinemaAngle = enumOrDefault(prefs.getString("cinemaShutterAngle", null), base.cinemaShutterAngle)
 
         return base.copy(
             mode = mode,
@@ -120,6 +126,10 @@ class CameraPreferencesManager(context: Context) {
             selfTimer = selfTimer,
             timelapseInterval = tlInterval,
             filmBorderStyle = filmBorder,
+            scopeMode = scopeMode,
+            showHistogram = (scopeMode != CinemaScopeMode.OFF),
+            anamorphicMode = anamorphicMode,
+            cinemaShutterAngle = cinemaAngle,
             customLutStrength = prefs.getFloat("customLutStrength", 1.0f).coerceIn(0f, 1f)
         )
     }

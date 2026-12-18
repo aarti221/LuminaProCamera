@@ -24,15 +24,17 @@ import kotlin.math.abs
 class LuminaVideoGradeEffect(
     private val params: ColorGradeParams,
     private val applyLogToRec709: Boolean,
-    private val customLut: CubeLutData? = null
+    private val customLut: CubeLutData? = null,
+    private val anamorphicFactor: Float = 1.0f
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
-        return LuminaVideoGradeShaderProgram(useHdr, params, applyLogToRec709, customLut)
+        return LuminaVideoGradeShaderProgram(useHdr, params, applyLogToRec709, customLut, anamorphicFactor)
     }
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean {
-        return customLut == null &&
+        return anamorphicFactor <= 1.02f &&
+            customLut == null &&
             !applyLogToRec709 &&
             params.profile == ColorProfile.APPLE_NATURAL &&
             abs(params.exposure) < 0.005f &&
@@ -52,7 +54,8 @@ private class LuminaVideoGradeShaderProgram(
     useHdr: Boolean,
     params: ColorGradeParams,
     applyLogToRec709: Boolean,
-    customLut: CubeLutData?
+    customLut: CubeLutData?,
+    private val anamorphicFactor: Float
 ) : BaseGlShaderProgram(
     /* useHighPrecisionColorComponents= */ useHdr,
     /* texturePoolCapacity= */ 1
@@ -263,6 +266,13 @@ void main() {
     }
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        if (anamorphicFactor > 1.02f) {
+            // Shrink vertical height by 1/squeezeFactor so horizontal width stays within 4K encoder limits (<= 3840px)
+            // producing a true native 2.36:1 (1.33x) or 2.75:1 (1.55x) CinemaScope MP4!
+            val outW = (inputWidth / 2) * 2
+            val outH = (((inputHeight.toFloat() / anamorphicFactor).toInt()) / 2) * 2
+            return Size(outW.coerceAtLeast(64), outH.coerceAtLeast(64))
+        }
         return Size(inputWidth, inputHeight)
     }
 

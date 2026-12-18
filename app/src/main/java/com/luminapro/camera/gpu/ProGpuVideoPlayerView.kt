@@ -107,6 +107,11 @@ class ProGpuVideoPlayerView(context: Context) : GLSurfaceView(context) {
         requestRender()
     }
 
+    fun setAnamorphicFactor(factor: Float) {
+        renderer.setAnamorphicFactor(factor)
+        requestRender()
+    }
+
     fun togglePlayPause() {
         val mp = mediaPlayer ?: return
         try {
@@ -442,6 +447,8 @@ void main() {
     private var viewH = 1080
     private var videoW = 1920
     private var videoH = 1080
+    @Volatile
+    private var anamorphicFactor = 1.0f
 
     private var program = 0
     private var oesTexId = 0
@@ -510,6 +517,11 @@ void main() {
     fun updateVideoDimensions(w: Int, h: Int) {
         videoW = w.coerceAtLeast(1)
         videoH = h.coerceAtLeast(1)
+        recomputeFitMvp()
+    }
+
+    fun setAnamorphicFactor(factor: Float) {
+        anamorphicFactor = factor.coerceIn(1.0f, 2.0f)
         recomputeFitMvp()
     }
 
@@ -668,7 +680,7 @@ void main() {
 
     private fun recomputeFitMvp() {
         val viewAspect = viewW.toFloat() / viewH.toFloat().coerceAtLeast(1f)
-        val vidAspect = videoW.toFloat() / videoH.toFloat().coerceAtLeast(1f)
+        val vidAspect = (videoW.toFloat() / videoH.toFloat().coerceAtLeast(1f)) * anamorphicFactor
         var sx = 1f
         var sy = 1f
         if (vidAspect > viewAspect) {

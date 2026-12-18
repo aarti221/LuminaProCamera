@@ -1930,6 +1930,49 @@ class ProCamera2Controller(private val context: Context) {
         return bitmaps
     }
 
+    /**
+     * Part 14: High-speed single JPEG capture optimized for Pro Hold-to-Shoot Burst.
+     * Targets both previewSurface & jpegReader to minimize viewfinder stutter during rapid fire!
+     */
+    suspend fun captureSingleFastBurstFrame(maxDecodeDimension: Int = 2600): Bitmap? {
+        val device = cameraDevice ?: return null
+        val session = captureSession ?: return null
+        val reader = jpegReader ?: return null
+        val chars = currentCharacteristics ?: return null
+        val handler = bgHandler ?: return null
+
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val deferred = CompletableDeferred<Bitmap?>()
+        reader.setOnImageAvailableListener({ r ->
+            val img = r.acquireLatestImage()
+            if (img != null) {
+                try {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    deferred.complete(decodeScaledAndRotated(bytes, maxDecodeDimension, sensorOrientation, isFront))
+                } catch (_: Exception) {
+                    deferred.complete(null)
+                } finally {
+                    img.close()
+                }
+            }
+        }, handler)
+
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(reader.surface)
+            previewSurface?.let { addTarget(it) }
+            applyActiveControlsToBuilder(this, isVideo = false)
+            set(CaptureRequest.JPEG_QUALITY, 93.toByte())
+        }
+        return try {
+            session.capture(builder.build(), null, handler)
+            withTimeoutOrNull(1800L) { deferred.await() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun captureRawDng(): RawCaptureBundle? {
         val device = cameraDevice ?: return null
         val session = captureSession ?: return null

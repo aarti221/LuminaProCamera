@@ -14,7 +14,10 @@ import android.util.Size
 import com.luminapro.camera.model.GpuPreviewConfig
 import com.luminapro.camera.model.HistogramData
 import com.luminapro.camera.model.DslrAfGrid
+import com.luminapro.camera.model.CinemaScopeMode
 import com.luminapro.camera.model.PeakingColor
+import com.luminapro.camera.model.VectorscopeData
+import com.luminapro.camera.model.WaveformData
 import com.luminapro.camera.ui.AdaptiveRefreshRateManager
 import kotlin.math.abs
 import java.nio.ByteBuffer
@@ -320,6 +323,8 @@ void main() {
 
     var onSurfaceTextureReady: ((SurfaceTexture) -> Unit)? = null
     var onHistogramReady: ((HistogramData) -> Unit)? = null
+    var onWaveformReady: ((WaveformData) -> Unit)? = null
+    var onVectorscopeReady: ((VectorscopeData) -> Unit)? = null
     var onAfZoneScoresReady: ((FloatArray) -> Unit)? = null
     var onAnalysisFrameReady: ((Bitmap) -> Unit)? = null
 
@@ -400,7 +405,9 @@ void main() {
         }
 
     fun updateConfig(newConfig: GpuPreviewConfig) {
+        val factorChanged = kotlin.math.abs(config.anamorphicFactor - newConfig.anamorphicFactor) > 0.01f
         config = newConfig
+        if (factorChanged) recomputeCenterCropMvp()
     }
 
     fun setCustomLut(lut: CubeLutData?) {
@@ -562,6 +569,12 @@ void main() {
             val hist = computeHistogramFromRgba(readbackBytes, FBO_W * FBO_H)
             onHistogramReady?.invoke(hist)
         }
+        if (cfg.scopeMode == CinemaScopeMode.LUMA_WAVEFORM && onWaveformReady != null) {
+            onWaveformReady?.invoke(computeWaveformFromRgba(readbackBytes))
+        }
+        if (cfg.scopeMode == CinemaScopeMode.CHROMA_VECTORSCOPE && onVectorscopeReady != null) {
+            onVectorscopeReady?.invoke(computeVectorscopeFromRgba(readbackBytes))
+        }
 
         if (cfg.dslrAfScanEnabled && onAfZoneScoresReady != null) {
             val afScores = computeDslr9PointFocusScores(readbackBytes)
@@ -630,6 +643,85 @@ void main() {
         )
     }
 
+
+    /**
+     * Part 14: Computes a real-time 48x24 spatial Luma Waveform directly from the 160x120 GPU FBO.
+     * Each column corresponds to horizontal position across the frame; rows represent 0..100% IRE.
+     */
+    private fun computeWaveformFromRgba(buf: ByteBuffer): WaveformData {
+        val cols = 48
+        val rows = 24
+        val counts = IntArray(cols * rows)
+        var maxCount = 1
+
+        var y = 0
+        while (y < FBO_H) {
+            val rowOff = y * FBO_W
+            var x = 0
+            while (x < FBO_W) {
+                val idx = (rowOff + x) shl 2
+                val r = buf.get(idx).toInt() and 0xFF
+                val g = buf.get(idx + 1).toInt() and 0xFF
+                val b = buf.get(idx + 2).toInt() and 0xFF
+                val luma = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+
+                val col = (x * cols / FBO_W).coerceIn(0, cols - 1)
+                val row = (luma * rows / 256).coerceIn(0, rows - 1)
+                val cell = row * cols + col
+                val next = counts[cell] + 1
+                counts[cell] = next
+                if (next > maxCount) maxCount = next
+                x += 2
+            }
+            y += 2
+        }
+
+        val normDenom = (maxCount.toFloat() * 0.48f).coerceAtLeast(1f)
+        val grid = FloatArray(cols * rows) { i ->
+            (counts[i].toFloat() / normDenom).coerceIn(0f, 1f)
+        }
+        return WaveformData(columns = cols, rows = rows, grid = grid)
+    }
+
+    /**
+     * Part 14: Computes a real-time 32x32 Cb/Cr Chroma Vectorscope from the 160x120 GPU FBO.
+     */
+    private fun computeVectorscopeFromRgba(buf: ByteBuffer): VectorscopeData {
+        val bins = 32
+        val counts = IntArray(bins * bins)
+        var maxCount = 1
+
+        var y = 0
+        while (y < FBO_H) {
+            val rowOff = y * FBO_W
+            var x = 0
+            while (x < FBO_W) {
+                val idx = (rowOff + x) shl 2
+                val r = (buf.get(idx).toInt() and 0xFF) / 255f
+                val g = (buf.get(idx + 1).toInt() and 0xFF) / 255f
+                val b = (buf.get(idx + 2).toInt() and 0xFF) / 255f
+
+                // Rec.709 Cb & Cr in [-0.5, +0.5]
+                val cb = (-0.1146f * r - 0.3854f * g + 0.5000f * b)
+                val cr = ( 0.5000f * r - 0.4542f * g - 0.0458f * b)
+
+                val bx = ((cb + 0.5f) * bins).toInt().coerceIn(0, bins - 1)
+                val by = ((0.5f - cr) * bins).toInt().coerceIn(0, bins - 1)
+                val cell = by * bins + bx
+                val next = counts[cell] + 1
+                counts[cell] = next
+                if (next > maxCount) maxCount = next
+                x += 2
+            }
+            y += 2
+        }
+
+        val normDenom = (maxCount.toFloat() * 0.32f).coerceAtLeast(1f)
+        val grid = FloatArray(bins * bins) { i ->
+            (counts[i].toFloat() / normDenom).coerceIn(0f, 1f)
+        }
+        return VectorscopeData(bins = bins, grid = grid)
+    }
 
     private fun sampleFboLuma(buf: ByteBuffer, x: Int, y: Int): Int {
         val cx = x.coerceIn(0, FBO_W - 1)
@@ -770,18 +862,31 @@ void main() {
         val bh = if (isRotated) previewSize.width.toFloat() else previewSize.height.toFloat()
 
         val viewAspect = vw / vh
-        val bufferAspect = bw / bh.coerceAtLeast(1f)
-
-        var sx = 1f
-        var sy = 1f
-        if (bufferAspect > viewAspect) {
-            sx = bufferAspect / viewAspect
-        } else {
-            sy = viewAspect / bufferAspect
-        }
+        val squeeze = config.anamorphicFactor.coerceIn(1.0f, 2.0f)
 
         Matrix.setIdentityM(mvpMatrix, 0)
-        Matrix.scaleM(mvpMatrix, 0, sx, sy, 1f)
+        if (squeeze > 1.05f) {
+            // Anamorphic Desqueeze Letterbox: fit full widescreen CinemaScope horizontally so user sees 100% of frame!
+            val desqueezedAspect = (bw / bh.coerceAtLeast(1f)) * squeeze
+            var sx = 1f
+            var sy = 1f
+            if (desqueezedAspect > viewAspect) {
+                sy = viewAspect / desqueezedAspect
+            } else {
+                sx = desqueezedAspect / viewAspect
+            }
+            Matrix.scaleM(mvpMatrix, 0, sx, sy, 1f)
+        } else {
+            val bufferAspect = bw / bh.coerceAtLeast(1f)
+            var sx = 1f
+            var sy = 1f
+            if (bufferAspect > viewAspect) {
+                sx = bufferAspect / viewAspect
+            } else {
+                sy = viewAspect / bufferAspect
+            }
+            Matrix.scaleM(mvpMatrix, 0, sx, sy, 1f)
+        }
     }
 
     private fun buildProgram(vertexSrc: String, fragSrc: String): Int {

@@ -384,6 +384,11 @@ fun VideoGradingPlayerScreen(
     var trimInitialized by remember(item.uri) { mutableStateOf(false) }
     var exportCodec by remember(item.uri) { mutableStateOf(VideoExportCodec.HEVC) }
     var exportMuteAudio by remember(item.uri) { mutableStateOf(false) }
+    var videoAnamorphic by remember(item.uri) { mutableStateOf(AnamorphicMode.OFF) }
+
+    LaunchedEffect(playerViewRef, videoAnamorphic) {
+        playerViewRef?.setAnamorphicFactor(videoAnamorphic.squeezeFactor)
+    }
     var isExporting by remember(item.uri) { mutableStateOf(false) }
     var exportProgress by remember(item.uri) { mutableFloatStateOf(0f) }
 
@@ -419,11 +424,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -462,7 +463,8 @@ fun VideoGradingPlayerScreen(
                 totalDurationMs = totalDur,
                 codec = exportCodec,
                 muteAudio = exportMuteAudio,
-                customLut = selectedVideoLutData
+                customLut = selectedVideoLutData,
+                anamorphicFactor = videoAnamorphic.squeezeFactor
             ),
             onProgress = { frac ->
                 exportProgress = frac
@@ -858,6 +860,14 @@ fun VideoGradingPlayerScreen(
                             accent = LeicaRed
                         ) {
                             exportMuteAudio = !exportMuteAudio
+                        }
+                        StudioChip(
+                            label = "Desqueeze: ${videoAnamorphic.shortTag}",
+                            active = videoAnamorphic != AnamorphicMode.OFF,
+                            accent = CyanPeak
+                        ) {
+                            val entries = AnamorphicMode.entries
+                            videoAnamorphic = entries[(videoAnamorphic.ordinal + 1) % entries.size]
                         }
                     }
                 }

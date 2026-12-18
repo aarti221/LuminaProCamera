@@ -156,7 +156,9 @@ fun CameraScreen(
         fe.liveIso,
         state.dslrAf.enabled,
         state.falseColorEnabled,
-        state.customLutStrength
+        state.customLutStrength,
+        state.scopeMode,
+        state.anamorphicMode
     ) {
         state.toGpuPreviewConfig()
     }
@@ -183,6 +185,12 @@ fun CameraScreen(
 
     // Crisp DSLR tactile haptic tick right when Multi-Point AF snaps to Green Lock!
     val dslrLockAnim = remember { Animatable(1f) }
+    LaunchedEffect(state.burstCaptureCount) {
+        if (state.isBurstCapturing && state.burstCaptureCount > 0) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
     LaunchedEffect(state.dslrAf.lockPulseId) {
         if (state.dslrAf.lockPulseId > 0L) {
             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -197,11 +205,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -352,6 +356,12 @@ fun CameraScreen(
                         }
                         renderer.onHistogramReady = { hist ->
                             viewModel.onLiveHistogramUpdated(hist)
+                        }
+                        renderer.onWaveformReady = { wave ->
+                            viewModel.onLiveWaveformUpdated(wave)
+                        }
+                        renderer.onVectorscopeReady = { vec ->
+                            viewModel.onLiveVectorscopeUpdated(vec)
                         }
                         renderer.onAfZoneScoresReady = { scores ->
                             viewModel.onAfZoneScoresUpdated(scores)
@@ -644,42 +654,6 @@ fun CameraScreen(
                     )
                 }
             }
-
-            if (state.mode == CaptureMode.TIMELAPSE) {
-                Column(modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    val speedMult = (30f * state.timelapseInterval.seconds).roundToInt()
-                    Text(
-                        text = "${state.videoResolution.label} TIMELAPSE · ${speedMult}x SPEED (30FPS OUTPUT)",
-                        color = CyanPeak,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PillToggle(
-                            label = state.videoResolution.label,
-                            active = state.videoResolution == VideoResolution.UHD_4K,
-                            accent = AppleGold,
-                            onClick = { viewModel.toggleVideoResolution() }
-                        )
-                        TimelapseInterval.entries.forEach { iv ->
-                            PillToggle(
-                                label = iv.label,
-                                active = state.timelapseInterval == iv,
-                                accent = CyanPeak,
-                                onClick = { viewModel.setTimelapseInterval(iv) }
-                            )
-                        }
-                    }
-                }
-        }
 
             // 2B. Blackmagic Cinema Monospace Telemetry Strip (in HYBRID & CINE HUD modes, or when recording/locked)
             val showTelemetry = state.hudStyle != HudStyle.APPLE_CLEAN ||
@@ -996,10 +970,16 @@ fun CameraScreen(
                             onClick = { viewModel.toggleFalseColor() }
                         )
                         PillToggle(
-                            label = "RGB HIST",
-                            active = state.showHistogram,
+                            label = if (state.scopeMode == CinemaScopeMode.OFF) "SCOPES" else "SCOPE ${state.scopeMode.shortTag}",
+                            active = state.scopeMode != CinemaScopeMode.OFF,
                             accent = AppleGold,
-                            onClick = { viewModel.toggleHistogram() }
+                            onClick = { viewModel.cycleCinemaScopeMode() }
+                        )
+                        PillToggle(
+                            label = if (state.anamorphicMode == AnamorphicMode.OFF) "ANAMORPH" else "SCOPE ${state.anamorphicMode.shortTag}",
+                            active = state.anamorphicMode != AnamorphicMode.OFF,
+                            accent = CyanPeak,
+                            onClick = { viewModel.cycleAnamorphicMode() }
                         )
                         PillToggle(
                             label = if (state.dslrAf.enabled) "9-PT AF" else "AF SPOT",
@@ -1153,7 +1133,7 @@ fun CameraScreen(
             }
 
             // 2E. Floating Cinema Scopes Row: Left = Stereo Audio dB VU Meter (CINEMATIC) | Right = Live RGB Histogram
-            if (!state.showTopToolsDrawer && (state.showHistogram || state.mode == CaptureMode.CINEMATIC_VIDEO)) {
+            if (!state.showTopToolsDrawer && (state.scopeMode != CinemaScopeMode.OFF || state.mode == CaptureMode.CINEMATIC_VIDEO)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1170,11 +1150,20 @@ fun CameraScreen(
                         Spacer(Modifier.width(1.dp))
                     }
 
-                    if (state.showHistogram) {
-                        LiveRgbHistogramCard(
+                    when (state.scopeMode) {
+                        CinemaScopeMode.RGB_HISTOGRAM -> LiveRgbHistogramCard(
                             histogram = state.histogram,
-                            onClick = { viewModel.toggleHistogram() }
+                            onClick = { viewModel.cycleCinemaScopeMode() }
                         )
+                        CinemaScopeMode.LUMA_WAVEFORM -> LiveLumaWaveformCard(
+                            waveform = state.waveform,
+                            onClick = { viewModel.cycleCinemaScopeMode() }
+                        )
+                        CinemaScopeMode.CHROMA_VECTORSCOPE -> LiveChromaVectorscopeCard(
+                            vectorscope = state.vectorscope,
+                            onClick = { viewModel.cycleCinemaScopeMode() }
+                        )
+                        CinemaScopeMode.OFF -> {}
                     }
                 }
             }
@@ -1493,12 +1482,53 @@ fun CameraScreen(
                                 onClick = { viewModel.cycleMicrophone() }
                             )
                             Text("BITRATE", color = MutedText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                            PillToggle(
+                                label = "∠ ${state.cinemaShutterAngle.label}",
+                                active = state.cinemaShutterAngle != CinemaShutterAngle.AUTO,
+                                accent = AppleGold,
+                                onClick = { viewModel.cycleCinemaShutterAngle() }
+                            )
                             listOf(35, 80, 150, 200).forEach { mbps ->
                                 PillToggle(
                                     label = "${mbps}M",
                                     active = state.videoBitrateMbps == mbps,
                                     accent = LeicaRed,
                                     onClick = { viewModel.setVideoBitrate(mbps) }
+                                )
+                            }
+                        }
+                    }
+                }
+                CaptureMode.TIMELAPSE -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val speedMult = (30f * state.timelapseInterval.seconds).roundToInt()
+                        Text(
+                            text = "${state.videoResolution.label} TIMELAPSE · ${speedMult}x SPEED (30FPS OUTPUT)",
+                            color = CyanPeak,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PillToggle(
+                                label = state.videoResolution.label,
+                                active = state.videoResolution == VideoResolution.UHD_4K,
+                                accent = AppleGold,
+                                onClick = { viewModel.toggleVideoResolution() }
+                            )
+                            TimelapseInterval.entries.forEach { iv ->
+                                PillToggle(
+                                    label = iv.label,
+                                    active = state.timelapseInterval == iv,
+                                    accent = CyanPeak,
+                                    onClick = { viewModel.setTimelapseInterval(iv) }
                                 )
                             }
                         }
@@ -1659,21 +1689,27 @@ fun CameraScreen(
                     }
                 }
 
-                // Precision Multi-Ring Optical Shutter Button
+                // Precision Multi-Ring Optical Shutter Button (Tap to Shoot | Press & Hold for High-Speed Burst!)
                 val isVideo = state.mode == CaptureMode.CINEMATIC_VIDEO
                 val isTimelapse = state.mode == CaptureMode.TIMELAPSE
                 val isActivelyRecording = state.isRecordingVideo || state.isRecordingTimelapse
+                val supportsHoldBurst = (state.mode == CaptureMode.PHOTO || state.mode == CaptureMode.PRO) && state.selfTimer == SelfTimerOption.OFF
                 val ringColor = when {
+                    state.isBurstCapturing -> AppleGold
                     isVideo || state.mode == CaptureMode.SUPER_RES_8K -> LeicaRed
                     isTimelapse -> CyanPeak
                     state.mode == CaptureMode.NIGHT -> AppleGold
                     else -> Color.White
                 }
                 val innerBg = when {
+                    state.isBurstCapturing -> AppleGold
                     isVideo -> LeicaRed
                     isTimelapse -> CyanPeak
                     else -> Color.White
                 }
+                val isProcessingState = rememberUpdatedState(state.isProcessing)
+                val supportsBurstState = rememberUpdatedState(supportsHoldBurst)
+
                 Box(
                     modifier = Modifier
                         .size(78.dp)
@@ -1682,13 +1718,48 @@ fun CameraScreen(
                         .padding(6.dp)
                         .clip(if (isActivelyRecording) RoundedCornerShape(14.dp) else CircleShape)
                         .background(innerBg)
-                        .clickable(enabled = !state.isProcessing) {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            viewModel.onShutterPressed()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                if (isProcessingState.value) return@awaitEachGesture
+                                val downTimeMs = System.currentTimeMillis()
+                                var burstStarted = false
+
+                                while (true) {
+                                    val ev = withTimeoutOrNull(45L) { awaitPointerEvent() }
+                                    val now = System.currentTimeMillis()
+                                    if (ev == null) {
+                                        if (!burstStarted && supportsBurstState.value && (now - downTimeMs) >= 340L) {
+                                            burstStarted = true
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.startHoldBurstCapture()
+                                        }
+                                        continue
+                                    }
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!ch.pressed) {
+                                        if (burstStarted) {
+                                            viewModel.stopHoldBurstCapture()
+                                        } else {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.onShutterPressed()
+                                        }
+                                        break
+                                    }
+                                }
+                            }
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    if (isActivelyRecording) {
+                    if (state.isBurstCapturing) {
+                        Text(
+                            text = "${state.burstCaptureCount}",
+                            color = Color.Black,
+                            fontSize = 24.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    } else if (isActivelyRecording) {
                         Icon(
                             Icons.Rounded.Stop,
                             contentDescription = "Stop Recording",
@@ -1881,6 +1952,153 @@ private fun LiveStereoAudioVuCard(
 
             drawChannelBar(0f, meter.leftNorm, meter.peakLeftNorm)
             drawChannelBar(barH + 4f, meter.rightNorm, meter.peakRightNorm)
+        }
+    }
+}
+
+@Composable
+private fun LiveLumaWaveformCard(
+    waveform: WaveformData,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(134.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xC206080E))
+            .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("WAVEFORM", color = MintOptimal, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.ExtraBold)
+            Text("IRE", color = MutedText, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace)
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            // 0%, 25%, 50%, 75%, 100% IRE graticule lines
+            listOf(0.10f, 0.50f, 0.90f).forEach { frac ->
+                val y = h * (1f - frac)
+                drawLine(Color.White.copy(alpha = 0.14f), Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+            }
+            val cols = waveform.columns
+            val rows = waveform.rows
+            if (waveform.grid.size >= cols * rows) {
+                val cellW = w / cols.toFloat()
+                val cellH = h / rows.toFloat()
+                for (r in 0 until rows) {
+                    val yTop = h - (r + 1) * cellH
+                    val ireFrac = r.toFloat() / rows.toFloat()
+                    val baseCol = when {
+                        ireFrac >= 0.92f -> LeicaRed
+                        ireFrac >= 0.78f -> AppleGold
+                        else -> MintOptimal
+                    }
+                    for (c in 0 until cols) {
+                        val density = waveform.grid[r * cols + c]
+                        if (density > 0.06f) {
+                            drawRect(
+                                color = baseCol.copy(alpha = density.coerceIn(0.15f, 0.95f)),
+                                topLeft = Offset(c * cellW, yTop),
+                                size = Size(cellW + 0.6f, cellH + 0.6f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveChromaVectorscopeCard(
+    vectorscope: VectorscopeData,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(104.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xC206080E))
+            .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("VECTOR", color = CyanPeak, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.ExtraBold)
+            Text("SKIN", color = AppleGold, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace)
+        }
+        Canvas(
+            modifier = Modifier
+                .size(84.dp)
+        ) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val rad = size.minDimension * 0.46f
+
+            // Graticule rings & crosshairs
+            drawCircle(Color.White.copy(alpha = 0.18f), radius = rad, center = Offset(cx, cy), style = Stroke(1.2f))
+            drawCircle(Color.White.copy(alpha = 0.10f), radius = rad * 0.5f, center = Offset(cx, cy), style = Stroke(1f))
+            drawLine(Color.White.copy(alpha = 0.14f), Offset(cx - rad, cy), Offset(cx + rad, cy), strokeWidth = 1f)
+            drawLine(Color.White.copy(alpha = 0.14f), Offset(cx, cy - rad), Offset(cx, cy + rad), strokeWidth = 1f)
+
+            // Broadcast Skin-Tone I-Line (upper-left ~123° in Cb/Cr space)
+            val skinRad = Math.toRadians(-123.0)
+            drawLine(
+                color = AppleGold.copy(alpha = 0.72f),
+                start = Offset(cx, cy),
+                end = Offset(cx + cos(skinRad).toFloat() * rad, cy + sin(skinRad).toFloat() * rad),
+                strokeWidth = 1.6f
+            )
+
+            // 6 Broadcast Color Target Dots (R, Mg, B, Cy, G, Yl)
+            val targets = listOf(
+                Triple(0.32f, -0.78f, LeicaRed),
+                Triple(0.70f, -0.58f, Color(0xFFFF40D6)),
+                Triple(0.74f, 0.25f, Color(0xFF3B82F6)),
+                Triple(-0.32f, 0.78f, CyanPeak),
+                Triple(-0.70f, 0.58f, MintOptimal),
+                Triple(-0.74f, -0.25f, AppleGold)
+            )
+            targets.forEach { (dx, dy, col) ->
+                drawCircle(col.copy(alpha = 0.75f), radius = 2.6f, center = Offset(cx + dx * rad, cy + dy * rad))
+            }
+
+            // Live Chroma Scatter Plot
+            val bins = vectorscope.bins
+            if (vectorscope.grid.size >= bins * bins) {
+                val cell = (rad * 2f) / bins.toFloat()
+                val left = cx - rad
+                val top = cy - rad
+                for (by in 0 until bins) {
+                    for (bx in 0 until bins) {
+                        val d = vectorscope.grid[by * bins + bx]
+                        if (d > 0.08f) {
+                            drawRect(
+                                color = CyanPeak.copy(alpha = d.coerceIn(0.22f, 0.96f)),
+                                topLeft = Offset(left + bx * cell, top + by * cell),
+                                size = Size(cell + 0.8f, cell + 0.8f)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

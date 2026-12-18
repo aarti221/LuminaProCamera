@@ -1,18 +1,15 @@
-# Lumina Pro Camera v14 (Parts 1–13 — Persistent Settings, `C1/C2/C3` Presets, Self-Timer, 4K Timelapse & Leica EXIF Film Border)
+# Lumina Pro Camera v15 (Parts 1–14 — Live Waveform & Vectorscope Scopes, Anamorphic 1.33x/1.55x Desqueeze, 180° Cinema Shutter Angle & Pro Hold-to-Shoot Burst)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 13 (`v14`)
-- **Persistent Settings & `C1 / C2 / C3` Pro Custom Preset Slots (`CameraPreferencesManager.kt`):**
-  - Automatically restores your last capture mode, output format, Leica/Apple color profile, custom `.cube` 3D LUT + mix strength, HUD style, Adaptive 120Hz setting, DSLR 9-Point AF, self-timer, timelapse interval, video settings, and film border across app restarts.
-  - Three customizable Pro preset slots (`C1`, `C2`, `C3` — pre-loaded with **C1 Street**, **C2 Cine 4K**, **C3 Night**) inside the Top Tools Drawer (`▾`): tap a slot to instantly recall the full camera state, or tap its green **`+`** badge to overwrite it with your current setup.
-- **Self-Timer (`OFF / 3s / 5s / 10s`) with Animated Countdown & Audio/Haptic Cue:**
-  - Toggle `⏱ 3s / 5s / 10s` inside the Top Tools Drawer or on the live viewfinder badge.
-  - Pressing Shutter or Volume-Up/Down launches a full-screen spring-animated countdown ring with subtle audio pips + haptics and instant tap-to-cancel (or swipe-back cancel).
-- **Real 4K / 1080p Hardware Timelapse Mode (`CaptureMode.TIMELAPSE`):**
-  - Powered by Android's hardware `MediaRecorder.setCaptureRate(1.0 / interval)` outputting silky 30fps HEVC MP4 clips at **`0.5s`**, **`1s`**, **`2s`**, **`5s`**, **`10s`**, or **`30s`** intervals.
-  - Live telemetry pill tracks real elapsed time, frames captured, and resulting 30fps playback duration, saving to `DCIM/LuminaPro/LUMINA_TL_...mp4` with a Cyan **`TIMELAPSE`** Gallery badge.
-- **Leica / Xiaomi Signature EXIF Film Border (`FilmBorderRenderer.kt`):**
-  - Toggle **`▣ LEICA`** (museum matte white) or **`▣ DARK`** (obsidian cinema frame) in the Top Tools Drawer for automatic stamping on capture, or add/preview borders on any photo inside the Gallery Color Studio.
-  - Displays the red Leica optical emblem, `LUMINA PRO` wordmark, active LUT/Color Profile, real focal length / aperture / shutter / ISO telemetry, and capture date stamp.
-- Includes Kotlin regex escape hardening (`CubeLutManager.kt`, `MediaExportManager.kt`), all **Parts 1–12** features, and the **Signed Release APK** GitHub Actions workflow.
+## What's New in Part 14 (`v15`)
+- **Real-Time Broadcast Cinema Scopes (`ProGpuViewfinderView.kt`, `CameraScreen.kt`):**
+  - Tap the live scope card (or **`SCOPE`** in the Top Tools Drawer) to cycle through **RGB Histogram (`HIST`)**, **48×24 Spatial Luma Waveform (`WAVE`)** with `IRE` graticule lines, and **32×32 Cb/Cr Chroma Vectorscope (`VECT`)** with 6 broadcast color targets and the golden **Skin-Tone I-Line**—computed directly from the 160×120 GPU FBO at zero UI stutter.
+- **Anamorphic `1.33x` & `1.55x` Desqueeze Engine (`ProGpuViewfinderView.kt`, `ProGpuVideoPlayerView.kt`, `LuminaVideoGradeEffect.kt`, `CameraViewModel.kt`):**
+  - Live OpenGL ES 3.0 CinemaScope widescreen desqueeze in both the camera viewfinder and Gallery Video Studio for clip-on `1.33x` / `1.55x` anamorphic lenses.
+  - Automatically desqueezes captured photos on save and exports encoder-safe native `2.36:1` / `2.75:1` widescreen MP4 clips through Media3 Transformer.
+- **180° Cinema Shutter Angle Mode (`CinemaShutterAngle`):**
+  - Cycle **`∠ AUTO / 90° / 180° / 270° / 360°`** inside `CINEMATIC` mode to lock hardware shutter speed automatically to your chosen video FPS (e.g. `180°` @ `30fps` = `1/60s`, `180°` @ `60fps` = `1/120s`) while Hybrid Shutter-Priority ISO maintains smooth exposure.
+- **Pro High-Speed Hold-to-Shoot Burst (`ProCamera2Controller.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
+  - Press and hold the Shutter button (`>= 340ms`) in `PHOTO` or `PRO` mode to fire continuous rapid-fire burst captures (up to 20 frames) with live frame counter badge and haptic feedback, saving every shot cleanly to `DCIM/LuminaPro/LUMINA_BURST_...jpg`.
+- **Critical v14 Compile & Lifecycle Fixes:** Fixed misplaced `CaptureMode.TIMELAPSE` branch inside `CameraScreen.kt`'s lifecycle observer and restored clean timer teardown inside `CameraViewModel.onCleared()`.
