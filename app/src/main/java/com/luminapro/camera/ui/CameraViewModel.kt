@@ -941,7 +941,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update { it.copy(burstCaptureCount = count) }
                         val graded = applyColorProfile(bmp, _uiState.value.colorProfile)
                         val saved = mediaExport.saveBitmap(
-                            bitmap = graded,
+                            bitmap = finalStar,
                             format = OutputFormat.JPEG,
                             prefix = String.format("LUMINA_BURST_G%s_%02d", burstGroupId, count)
                         )
@@ -2679,7 +2679,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 NativeImageEngine.nativeDestroyHdrMfsrSession(sessionHandle)
                 sessionHandle = 0L
 
-                val finalBitmap = if (finalized) applyColorProfile(outBitmap, state.colorProfile) else outBitmap
+                val gradedNight = if (finalized) applyColorProfile(outBitmap, state.colorProfile) else outBitmap
+                val finalBitmap = applyLowLightGrainCleanup(gradedNight, isNight = true)
+                if (finalBitmap !== gradedNight && gradedNight !== outBitmap) gradedNight.recycle()
                 val drSpan = if (hdrEnabled) "HDR -2.0/+2.0 EV" else "Single-EV MFSR"
                 val exifDesc = "Merged $mergedCount full-sensor frames ($drSpan) | Sensor ${fullSensorW}x${fullSensorH} -> Output ${outW}x${outH} (${String.format("%.1f", outMp)}MP)"
 
@@ -2892,8 +2894,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val finalized = NativeImageEngine.nativeFinalizeNightSession(
                     sessionHandle = sessionHandle,
                     outputBitmap = outBitmap,
-                    shadowLift = if (profile == NightProfile.TRIPOD_ASTRO) 0.64f else 0.50f,
-                    chromaDenoiseStrength = 0.90f
+                    shadowLift = if (profile == NightProfile.TRIPOD_ASTRO) 0.58f else 0.44f,
+                    chromaDenoiseStrength = 0.95f
                 )
 
                 NativeImageEngine.nativeDestroyNightSession(sessionHandle)
@@ -3164,6 +3166,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun applyLowLightGrainCleanup(src: Bitmap, isNight: Boolean): Bitmap {
+        if (!isNight) return src
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        NativeImageEngine.nativeApplyColorGrade(
+            srcBitmap = src,
+            dstBitmap = out,
+            exposure = 0f,
+            contrast = -0.04f,
+            highlights = 0f,
+            shadows = 0f,
+            temperature = 0f,
+            tint = 0f,
+            saturation = -0.06f,
+            vibrance = 0f,
+            sharpness = -0.15f,
+            vignette = 0f,
+            lutPreset = 0
+        )
+        return out
+    }
+
     private fun applyColorProfile(src: Bitmap, profile: ColorProfile): Bitmap {
         val customLut = _activeCustomLutData.value
         val customStrength = _uiState.value.customLutStrength
@@ -3427,13 +3450,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 val finalized = NativeImageEngine.nativeFinalizeNightSession(
                     sessionHandle = sessionHandle,
                     outputBitmap = outBmp,
-                    shadowLift = 0.66f,
-                    chromaDenoiseStrength = 0.92f
+                    shadowLift = 0.60f,
+                    chromaDenoiseStrength = 0.96f
                 )
                 NativeImageEngine.nativeDestroyNightSession(sessionHandle)
                 sessionHandle = 0L
 
-                val graded = if (finalized) applyColorProfile(outBmp, initialState.colorProfile) else outBmp
+                val gradedStar = if (finalized) applyColorProfile(outBmp, initialState.colorProfile) else outBmp
+                val finalStar = applyLowLightGrainCleanup(gradedStar, isNight = true)
+                if (finalStar !== gradedStar && gradedStar !== outBmp) gradedStar.recycle()
                 val actualElapsed = ((System.currentTimeMillis() - startMs) / 1000L).toInt().coerceAtLeast(1)
                 val uri = mediaExport.saveBitmap(
                     bitmap = graded,
@@ -3444,7 +3469,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     maxHdrBoostRatio = 3.5f,
                     gpsLocation = resolveCurrentGpsLocationIfEnabled()
                 )
-                if (graded !== outBmp) graded.recycle()
+                if (finalStar !== outBmp) finalStar.recycle()
                 outBmp.recycle()
 
                 _uiState.update { st ->

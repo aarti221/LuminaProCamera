@@ -1730,9 +1730,9 @@ class ProCamera2Controller(private val context: Context) {
                 val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(reader.surface)
                     applyActiveControlsToBuilder(this, isVideo = false)
-                    // Disable in-ISP smearing so our 16-frame C++ temporal stack preserves true texture & stars!
-                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
-                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                    // Use high-quality ISP noise reduction & conservative edge control to suppress dark grain
+                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                     set(CaptureRequest.JPEG_QUALITY, 96.toByte())
 
                     if (supportsManual && isoRange != null && expRange != null) {
