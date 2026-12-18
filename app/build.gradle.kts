@@ -14,7 +14,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 1
-        versionName = "11.0.${(System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 0}"
+        versionName = "12.0.${(System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()) ?: 0}"
 
         externalNativeBuild {
             cmake {
@@ -113,6 +113,12 @@ dependencies {
     // On-Device AI: Selfie Segmentation (Hair-Strand Portrait Matting) & Face Tracking (Person Focus Lock)
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("com.google.mlkit:face-detection:16.1.7")
+
+    // Video Export & GPU LUT Rendering: Jetpack Media3 Transformer + Effects
+    val media3Version = "1.5.1"
+    implementation("androidx.media3:media3-transformer:$media3Version")
+    implementation("androidx.media3:media3-effect:$media3Version")
+    implementation("androidx.media3:media3-common:$media3Version")
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")

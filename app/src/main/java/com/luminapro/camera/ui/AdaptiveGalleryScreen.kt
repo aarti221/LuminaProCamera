@@ -49,6 +49,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.luminapro.camera.gpu.ProGpuVideoPlayerView
+import com.luminapro.camera.gpu.VideoExportCodec
+import com.luminapro.camera.gpu.VideoExportRequest
+import com.luminapro.camera.gpu.VideoGradingExporter
 import com.luminapro.camera.gpu.VideoPlaybackState
 import com.luminapro.camera.model.*
 import com.luminapro.camera.ai.GalleryPersonDetectionResult
@@ -64,6 +67,15 @@ private fun formatDurationMs(ms: Long): String {
     val mins = totalSec / 60L
     val secs = totalSec % 60L
     return String.format("%d:%02d", mins, secs)
+}
+
+private fun formatDurationTenthsMs(ms: Long): String {
+    val clamped = ms.coerceAtLeast(0L)
+    val totalSec = clamped / 1000L
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    val tenths = (clamped % 1000L) / 100L
+    return String.format("%d:%02d.%d", mins, secs, tenths)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -250,18 +262,19 @@ private fun GalleryThumbnailTile(
                     fontWeight = FontWeight.Bold
                 )
             }
-            if (item.displayName.contains("CINE")) {
+            if (item.displayName.contains("GRADED") || item.displayName.contains("CINE")) {
+                val isGradedClip = item.displayName.contains("GRADED")
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(4.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(LeicaRed.copy(alpha = 0.85f))
+                        .background(if (isGradedClip) MintOptimal.copy(alpha = 0.9f) else LeicaRed.copy(alpha = 0.85f))
                         .padding(horizontal = 5.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = "CINE",
-                        color = Color.White,
+                        text = if (isGradedClip) "GRADED" else "CINE",
+                        color = if (isGradedClip) Color.Black else Color.White,
                         fontSize = 8.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -303,7 +316,7 @@ private fun GalleryThumbnailTile(
 }
 
 // =============================================================================
-// PART 7: LIVE OPENGL ES 3.0 VIDEO PLAYER + CINEMATIC LOG/LUT GRADING STUDIO
+// PART 7 + PART 11: LIVE OPENGL ES 3.0 VIDEO LUT PLAYER, TRIM STUDIO & REAL MP4 EXPORT
 // =============================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -315,7 +328,10 @@ fun VideoGradingPlayerScreen(
     onReturnHome: () -> Unit = onClose
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    val exporter = remember(context) { VideoGradingExporter(context) }
 
     var playerViewRef by remember { mutableStateOf<ProGpuVideoPlayerView?>(null) }
     var playback by remember { mutableStateOf(VideoPlaybackState()) }
@@ -323,6 +339,32 @@ fun VideoGradingPlayerScreen(
     var applyLogToRec709 by remember(item.uri) { mutableStateOf(item.displayName.contains("CINE")) }
     var showOriginal by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
+
+    // Part 11: Dual-Handle Trim In / Out + Hardware Export State
+    var trimStartMs by remember(item.uri) { mutableLongStateOf(0L) }
+    var trimEndMs by remember(item.uri) { mutableLongStateOf(item.durationMs.coerceAtLeast(1000L)) }
+    var trimInitialized by remember(item.uri) { mutableStateOf(false) }
+    var exportCodec by remember(item.uri) { mutableStateOf(VideoExportCodec.HEVC) }
+    var exportMuteAudio by remember(item.uri) { mutableStateOf(false) }
+    var isExporting by remember(item.uri) { mutableStateOf(false) }
+    var exportProgress by remember(item.uri) { mutableFloatStateOf(0f) }
+
+    // Sync exact duration once MediaPlayer prepares
+    LaunchedEffect(playback.isPrepared, playback.durationMs) {
+        if (playback.isPrepared && playback.durationMs > 0) {
+            val dur = playback.durationMs.toLong()
+            if (!trimInitialized || trimEndMs > dur || trimEndMs <= 1000L) {
+                trimStartMs = 0L
+                trimEndMs = dur
+                trimInitialized = true
+            }
+        }
+    }
+
+    // Keep live player looping cleanly inside the user's selected Trim In/Out range
+    LaunchedEffect(playerViewRef, trimStartMs, trimEndMs) {
+        playerViewRef?.setTrimRangeMs(trimStartMs.toInt(), trimEndMs.toInt())
+    }
 
     // Load saved non-destructive video look sidecar if user graded this clip before
     LaunchedEffect(item.uri) {
@@ -339,11 +381,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -354,9 +392,67 @@ fun VideoGradingPlayerScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            exporter.cancel()
             playerViewRef?.onPause()
             playerViewRef?.releaseAll()
         }
+    }
+
+    fun launchRealVideoExport() {
+        if (isExporting) return
+        val totalDur = playback.durationMs.toLong().coerceAtLeast(item.durationMs).coerceAtLeast(500L)
+        val safeStart = trimStartMs.coerceIn(0L, (totalDur - 300L).coerceAtLeast(0L))
+        val safeEnd = trimEndMs.coerceIn((safeStart + 250L).coerceAtMost(totalDur), totalDur)
+
+        playerViewRef?.pausePlayback()
+        isExporting = true
+        exportProgress = 0.02f
+
+        val outFile = viewModel.mediaExport.createVideoOutputFile(prefix = "LUMINA_GRADED")
+        exporter.startExport(
+            request = VideoExportRequest(
+                sourceUri = item.uri,
+                outputFile = outFile,
+                params = params,
+                applyLogToRec709 = applyLogToRec709,
+                trimStartMs = safeStart,
+                trimEndMs = safeEnd,
+                totalDurationMs = totalDur,
+                codec = exportCodec,
+                muteAudio = exportMuteAudio
+            ),
+            onProgress = { frac ->
+                exportProgress = frac
+            },
+            onCompleted = { file, usedCodec ->
+                scope.launch(Dispatchers.IO) {
+                    val savedUri = viewModel.mediaExport.publishVideoToMediaStore(file)
+                    viewModel.refreshGallery()
+                    withContext(Dispatchers.Main) {
+                        isExporting = false
+                        exportProgress = 0f
+                        val clipSec = (safeEnd - safeStart).coerceAtLeast(100L) / 1000f
+                        if (savedUri != null) {
+                            viewModel.showToast(
+                                String.format(
+                                    "Exported Graded MP4 (%.1fs • %s • %s)!",
+                                    clipSec,
+                                    usedCodec.label,
+                                    params.profile.label
+                                )
+                            )
+                        } else {
+                            viewModel.showToast("Export finished, but failed saving to Gallery")
+                        }
+                    }
+                }
+            },
+            onError = { errMsg ->
+                isExporting = false
+                exportProgress = 0f
+                viewModel.showToast("Export failed: $errMsg")
+            }
+        )
     }
 
     Scaffold(
@@ -365,70 +461,98 @@ fun VideoGradingPlayerScreen(
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = ObsidianBg),
                 navigationIcon = {
-                    IconButton(onClick = onClose) {
+                    IconButton(onClick = {
+                        if (isExporting) {
+                            exporter.cancel()
+                            isExporting = false
+                            viewModel.showToast("Video export cancelled")
+                        }
+                        onClose()
+                    }) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
                     }
                 },
                 title = {
                     Column {
-                        Text("Video LUT Studio", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("Video LUT & Trim Studio", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            text = "${playback.videoWidth}×${playback.videoHeight} • ${formatDurationMs(playback.durationMs.toLong())}",
-                            color = Color.White.copy(alpha = 0.6f),
+                            text = "${playback.videoWidth}×${playback.videoHeight} • Clip ${formatDurationTenthsMs((trimEndMs - trimStartMs).coerceAtLeast(0L))}",
+                            color = Color.White.copy(alpha = 0.65f),
                             fontSize = 10.sp
                         )
                     }
                 },
                 actions = {
-                    IconButton(onClick = onReturnHome) {
+                    IconButton(
+                        enabled = !isExporting,
+                        onClick = onReturnHome
+                    ) {
                         Icon(Icons.Rounded.PhotoCamera, contentDescription = "Camera Home", tint = Color.White.copy(alpha = 0.85f))
                     }
-                    IconButton(onClick = { showOriginal = !showOriginal }) {
+                    IconButton(
+                        enabled = !isExporting,
+                        onClick = { showOriginal = !showOriginal }
+                    ) {
                         Icon(
                             Icons.Rounded.Compare,
                             contentDescription = "Before/After",
                             tint = if (showOriginal) AppleGold else Color.White
                         )
                     }
-                    // Grab Full-Res Graded Still Frame from Video!
-                    IconButton(onClick = {
-                        playerViewRef?.captureGradedFrame { bmp ->
-                            if (bmp != null) {
-                                scope.launch(Dispatchers.IO) {
-                                    viewModel.mediaExport.saveBitmap(bmp, OutputFormat.JPEG, "LUMINA_VIDFRAME")
-                                    bmp.recycle()
-                                    viewModel.refreshGallery()
-                                    withContext(Dispatchers.Main) {
-                                        viewModel.showToast("Saved Graded Video Still Frame!")
+                    // Grab Full-Res Graded Still Frame from Video
+                    IconButton(
+                        enabled = !isExporting,
+                        onClick = {
+                            playerViewRef?.captureGradedFrame { bmp ->
+                                if (bmp != null) {
+                                    scope.launch(Dispatchers.IO) {
+                                        viewModel.mediaExport.saveBitmap(bmp, OutputFormat.JPEG, "LUMINA_VIDFRAME")
+                                        bmp.recycle()
+                                        viewModel.refreshGallery()
+                                        withContext(Dispatchers.Main) {
+                                            viewModel.showToast("Saved Graded Video Still Frame!")
+                                        }
                                     }
                                 }
                             }
                         }
-                    }) {
+                    ) {
                         Icon(Icons.Rounded.CameraAlt, contentDescription = "Grab Graded Frame", tint = AppleGold)
                     }
-                    // Save Non-Destructive Video Look Preset!
-                    IconButton(onClick = {
-                        scope.launch(Dispatchers.IO) {
-                            viewModel.mediaExport.saveVideoGradePreset(item.displayName, params, applyLogToRec709)
-                            withContext(Dispatchers.Main) {
-                                viewModel.showToast("Saved Video LUT Look!")
+                    // Save Non-Destructive Look Preset
+                    IconButton(
+                        enabled = !isExporting,
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                viewModel.mediaExport.saveVideoGradePreset(item.displayName, params, applyLogToRec709)
+                                withContext(Dispatchers.Main) {
+                                    viewModel.showToast("Saved Video LUT Look Preset!")
+                                }
                             }
                         }
-                    }) {
-                        Icon(Icons.Rounded.Save, contentDescription = "Save Video Look", tint = MintOptimal)
+                    ) {
+                        Icon(Icons.Rounded.BookmarkAdded, contentDescription = "Save Look Preset", tint = Color.White)
+                    }
+                    // Part 11: Real Hardware-Accelerated Graded + Trimmed MP4 Export!
+                    IconButton(
+                        enabled = !isExporting && playback.isPrepared,
+                        onClick = { launchRealVideoExport() }
+                    ) {
+                        Icon(Icons.Rounded.MovieCreation, contentDescription = "Export Graded MP4", tint = MintOptimal)
                     }
                 }
             )
         }
     ) { padding ->
+        val totalDurationFloat = playback.durationMs.coerceAtLeast(1000).toFloat()
+
         val playerPane: @Composable (Modifier) -> Unit = { mod ->
             Column(modifier = mod.background(Color.Black)) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clickable { playerViewRef?.togglePlayPause() },
+                        .clickable(enabled = !isExporting) { playerViewRef?.togglePlayPause() },
                     contentAlignment = Alignment.Center
                 ) {
                     AndroidView(
@@ -443,7 +567,7 @@ fun VideoGradingPlayerScreen(
                         }
                     )
 
-                    if (!playback.isPlaying && playback.isPrepared) {
+                    if (!playback.isPlaying && playback.isPrepared && !isExporting) {
                         Box(
                             modifier = Modifier
                                 .size(58.dp)
@@ -452,6 +576,68 @@ fun VideoGradingPlayerScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = "Play", tint = Color.White, modifier = Modifier.size(36.dp))
+                        }
+                    }
+
+                    // Part 11: Live Hardware Video Export Progress HUD
+                    if (isExporting) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xBB040508)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .widthIn(min = 240.dp, max = 300.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(Color(0xF00D1018))
+                                    .border(1.dp, MintOptimal.copy(alpha = 0.6f), RoundedCornerShape(22.dp))
+                                    .padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(64.dp)) {
+                                    CircularProgressIndicator(
+                                        progress = { exportProgress.coerceIn(0.02f, 1f) },
+                                        color = MintOptimal,
+                                        trackColor = Color.White.copy(alpha = 0.14f),
+                                        strokeWidth = 4.5.dp,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    Text(
+                                        text = "${(exportProgress * 100f).toInt()}%",
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
+                                Text(
+                                    text = "Rendering Graded MP4...",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${exportCodec.label} • ${params.profile.label} • ${formatDurationTenthsMs((trimEndMs - trimStartMs).coerceAtLeast(0L))}",
+                                    color = AppleGold,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        exporter.cancel()
+                                        isExporting = false
+                                        exportProgress = 0f
+                                        viewModel.showToast("Export cancelled")
+                                    },
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = LeicaRed),
+                                    modifier = Modifier.height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Cancel Export", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
 
@@ -477,11 +663,15 @@ fun VideoGradingPlayerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xFF0A0C12))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    IconButton(onClick = { playerViewRef?.togglePlayPause() }, modifier = Modifier.size(36.dp)) {
+                    IconButton(
+                        enabled = !isExporting,
+                        onClick = { playerViewRef?.togglePlayPause() },
+                        modifier = Modifier.size(34.dp)
+                    ) {
                         Icon(
                             imageVector = if (playback.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = "Play/Pause",
@@ -494,9 +684,10 @@ fun VideoGradingPlayerScreen(
                         fontSize = 11.sp
                     )
                     Slider(
-                        value = playback.positionMs.toFloat().coerceIn(0f, playback.durationMs.coerceAtLeast(1).toFloat()),
+                        enabled = !isExporting,
+                        value = playback.positionMs.toFloat().coerceIn(0f, totalDurationFloat),
                         onValueChange = { playerViewRef?.seekToMs(it.toInt()) },
-                        valueRange = 0f..playback.durationMs.coerceAtLeast(1).toFloat(),
+                        valueRange = 0f..totalDurationFloat,
                         modifier = Modifier.weight(1f),
                         colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = LeicaRed)
                     )
@@ -510,11 +701,11 @@ fun VideoGradingPlayerScreen(
                             isMuted = !isMuted
                             playerViewRef?.setMuted(isMuted)
                         },
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
                             imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                            contentDescription = "Mute",
+                            contentDescription = "Mute Preview",
                             tint = Color.White
                         )
                     }
@@ -528,20 +719,118 @@ fun VideoGradingPlayerScreen(
                     .background(Color(0xFF0E1016))
                     .verticalScroll(rememberScrollState())
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
+                // =============================================================
+                // PART 11: TRIM IN/OUT TIMELINE + REAL MP4 EXPORT STUDIO CARD
+                // =============================================================
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF151924))
+                        .border(1.dp, MintOptimal.copy(alpha = 0.42f), RoundedCornerShape(14.dp))
+                        .padding(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("TRIM & GPU MP4 EXPORT", color = MintOptimal, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(
+                                text = "IN ${formatDurationTenthsMs(trimStartMs)}  •  OUT ${formatDurationTenthsMs(trimEndMs)}  (${formatDurationTenthsMs((trimEndMs - trimStartMs).coerceAtLeast(0L))})",
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Button(
+                            enabled = !isExporting && playback.isPrepared,
+                            onClick = { launchRealVideoExport() },
+                            colors = ButtonDefaults.buttonColors(containerColor = MintOptimal, contentColor = Color.Black),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp)
+                        ) {
+                            Icon(Icons.Rounded.MovieCreation, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Export MP4", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+
+                    // Dual-Handle In/Out Trim RangeSlider
+                    val safeStartF = trimStartMs.toFloat().coerceIn(0f, (totalDurationFloat - 300f).coerceAtLeast(0f))
+                    val safeEndF = trimEndMs.toFloat().coerceIn((safeStartF + 250f).coerceAtMost(totalDurationFloat), totalDurationFloat)
+                    RangeSlider(
+                        enabled = !isExporting && playback.durationMs > 400,
+                        value = safeStartF..safeEndF,
+                        onValueChange = { range ->
+                            val newStart = range.start.toLong().coerceAtLeast(0L)
+                            val newEnd = range.endInclusive.toLong().coerceAtLeast(newStart + 250L)
+                            val movedStart = (newStart != trimStartMs)
+                            trimStartMs = newStart
+                            trimEndMs = newEnd
+                            playerViewRef?.seekToMs(if (movedStart) newStart.toInt() else newEnd.toInt())
+                        },
+                        valueRange = 0f..totalDurationFloat,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MintOptimal,
+                            activeTrackColor = MintOptimal,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                        )
+                    )
+
+                    // Quick Trim & Export Option Chips
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StudioChip(label = "Set In", active = false, accent = AppleGold) {
+                            val pos = playback.positionMs.toLong()
+                            if (pos < trimEndMs - 250L) trimStartMs = pos
+                        }
+                        StudioChip(label = "Set Out", active = false, accent = AppleGold) {
+                            val pos = playback.positionMs.toLong()
+                            if (pos > trimStartMs + 250L) trimEndMs = pos
+                        }
+                        StudioChip(label = "Full Clip", active = false, accent = Color.White) {
+                            trimStartMs = 0L
+                            trimEndMs = playback.durationMs.toLong().coerceAtLeast(1000L)
+                        }
+                        StudioChip(
+                            label = "Codec: ${exportCodec.label}",
+                            active = exportCodec == VideoExportCodec.HEVC,
+                            accent = MintOptimal
+                        ) {
+                            exportCodec = if (exportCodec == VideoExportCodec.HEVC) VideoExportCodec.H264 else VideoExportCodec.HEVC
+                        }
+                        StudioChip(
+                            label = if (exportMuteAudio) "Audio: MUTE" else "Audio: ON",
+                            active = exportMuteAudio,
+                            accent = LeicaRed
+                        ) {
+                            exportMuteAudio = !exportMuteAudio
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("CINEMATIC LOG & LUT GRADING", color = MintOptimal, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("CINEMATIC LOG & LUT GRADING", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (applyLogToRec709) MintOptimal.copy(alpha = 0.25f) else Color(0xFF1A1E29))
                             .border(1.dp, if (applyLogToRec709) MintOptimal else SubtleBorder, RoundedCornerShape(12.dp))
-                            .clickable { applyLogToRec709 = !applyLogToRec709 }
+                            .clickable(enabled = !isExporting) { applyLogToRec709 = !applyLogToRec709 }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
@@ -563,7 +852,7 @@ fun VideoGradingPlayerScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (active) LeicaRed else Color(0xFF1A1E29))
-                                .clickable { params = params.copy(profile = preset) }
+                                .clickable(enabled = !isExporting) { params = params.copy(profile = preset) }
                                 .padding(horizontal = 12.dp, vertical = 7.dp)
                         ) {
                             Text(preset.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -571,15 +860,15 @@ fun VideoGradingPlayerScreen(
                     }
                 }
 
-                GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { params = params.copy(exposure = it) }
-                GradeSlider("Contrast", params.contrast, -0.5f..0.8f) { params = params.copy(contrast = it) }
-                GradeSlider("Highlights", params.highlights, -1f..1f) { params = params.copy(highlights = it) }
-                GradeSlider("Shadows", params.shadows, -1f..1f) { params = params.copy(shadows = it) }
-                GradeSlider("Temperature", params.temperature, -1f..1f) { params = params.copy(temperature = it) }
-                GradeSlider("Tint", params.tint, -1f..1f) { params = params.copy(tint = it) }
-                GradeSlider("Saturation", params.saturation, -1f..1f) { params = params.copy(saturation = it) }
-                GradeSlider("Vibrance", params.vibrance, -1f..1f) { params = params.copy(vibrance = it) }
-                GradeSlider("Vignette", params.vignette, 0f..1f) { params = params.copy(vignette = it) }
+                GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { if (!isExporting) params = params.copy(exposure = it) }
+                GradeSlider("Contrast", params.contrast, -0.5f..0.8f) { if (!isExporting) params = params.copy(contrast = it) }
+                GradeSlider("Highlights", params.highlights, -1f..1f) { if (!isExporting) params = params.copy(highlights = it) }
+                GradeSlider("Shadows", params.shadows, -1f..1f) { if (!isExporting) params = params.copy(shadows = it) }
+                GradeSlider("Temperature", params.temperature, -1f..1f) { if (!isExporting) params = params.copy(temperature = it) }
+                GradeSlider("Tint", params.tint, -1f..1f) { if (!isExporting) params = params.copy(tint = it) }
+                GradeSlider("Saturation", params.saturation, -1f..1f) { if (!isExporting) params = params.copy(saturation = it) }
+                GradeSlider("Vibrance", params.vibrance, -1f..1f) { if (!isExporting) params = params.copy(vibrance = it) }
+                GradeSlider("Vignette", params.vignette, 0f..1f) { if (!isExporting) params = params.copy(vignette = it) }
             }
         }
 
@@ -590,7 +879,7 @@ fun VideoGradingPlayerScreen(
             }
         } else {
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-                playerPane(Modifier.weight(1.2f).fillMaxWidth())
+                playerPane(Modifier.weight(1.15f).fillMaxWidth())
                 gradingPane(Modifier.weight(1f).fillMaxWidth())
             }
         }

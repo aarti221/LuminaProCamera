@@ -1,19 +1,14 @@
-# Lumina Pro Camera v11 (Parts 1–10 — DSLR 9-Point Multi-Point Autofocus & Adaptive 60/90/120Hz Display Engine)
+# Lumina Pro Camera v12 (Parts 1–11 — Real Graded Video Export & Trim Studio)
 
-Native Android Camera2 + OpenGL ES 3.0 + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
+Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 10 (`v11`)
-- **DSLR 9-Point Multi-Point Autofocus Array (`CameraModels.kt`, `ProGpuViewfinderView.kt`, `ProCamera2Controller.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
-  - Classic 9-point DSLR AF diamond-grid across the central rule-of-thirds zone.
-  - Evaluates real-time edge contrast energy across all 9 points directly on the 160×120 GPU FBO readback buffer (sub-millisecond, zero extra Bitmap allocations) and prioritizes points overlapping ML Kit tracked faces/people.
-  - On shutter press, routes the exact union rectangle of the winning subject AF point(s) into Camera2 `CONTROL_AF_REGIONS` + `CONTROL_AE_REGIONS`, triggers hardware `CONTROL_AF_TRIGGER_START`, flashes **only the locked subject square(s) bright Mint Green** with a crisp haptic tick, and fires the capture.
-  - Toggleable anytime in the Top Tools Drawer (`9-PT AF` / `AF SPOT`).
-- **Auto-Adaptive 60 / 90 / 120Hz Smooth Display Engine (`AdaptiveRefreshRateManager.kt`, `MainActivity.kt`):**
-  - Automatically detects your phone's exact display panel (`60Hz`, `90Hz`, `120Hz`, or LTPO) at active physical resolution.
-  - Instantly ramps up to max supported refresh rate (up to `120Hz`) on every touch, during the 9-blade launch animation, Tactile Ruler Dial scrubbing, Gallery flings, and Portrait Studio brushing—then gracefully relaxes to `60Hz` when idle or recording 30fps video to protect battery and thermals.
-  - Decouples the OpenGL camera stream via `Surface.setFrameRate()` so Compose stays silky at 90/120Hz even over 30fps video or Night Mode.
-  - Toggleable in Top Tools Drawer (`AUTO 120Hz` / `60Hz ECO`) with a live `DISP 120Hz` / `90Hz` / `60Hz` telemetry readout in **Blackmagic Cine** HUD mode.
-- **Zero-Stutter 8.33 ms Frame Budget Polish (`MediaExportManager.kt`, `LaunchSplashOverlay.kt`, `CameraScreen.kt`):**
-  - Added memory-safe `LruCache<String, Bitmap>` thumbnail caching for 120Hz Gallery scrolling.
-  - Added `@Immutable` Compose state annotations and zero-allocation `Path` reuse in `LiveRgbHistogramCard` and `LaunchSplashOverlay`.
-- Includes all **Parts 1–9** features and the **Signed Release APK** GitHub Actions workflow.
+## What's New in Part 11 (`v12`)
+- **Hardware-Accelerated Graded Video Export (`LuminaVideoGradeEffect.kt`, `VideoGradingExporter.kt`):**
+  - Powered by **Jetpack Media3 Transformer (`1.5.1`)** with a custom OpenGL `GlEffect` / `BaseGlShaderProgram` that bakes your exact Log-to-Rec.709 conversion, all 6 Leica/Apple LUTs, exposure, contrast, highlights, shadows, white balance, saturation, vibrance, and vignette directly into a shareable MP4 saved to `DCIM/LuminaPro` (`LUMINA_GRADED_...mp4`).
+  - Supports **HEVC (`H.265`)** and **`H.264`** codec switching with automatic hardware fallback to `H.264` if an encoder rejects `HEVC`, plus optional **Audio Mute** export and HDR specular headroom preservation.
+- **Interactive Trim In / Out Studio (`AdaptiveGalleryScreen.kt`, `ProGpuVideoPlayerView.kt`):**
+  - Dual-handle `RangeSlider` timeline with tenth-of-a-second precision (`IN` / `OUT` / clip length), one-tap **`Set In`**, **`Set Out`**, and **`Full Clip`** chips.
+  - The live OpenGL video player automatically loops inside your selected trim window as you adjust handles and color sliders.
+  - Real-time hardware export overlay with circular progress percentage (`0%–100%`), codec/LUT readout, and instant **`Cancel Export`** control.
+  - Exported clips receive a bright Mint **`GRADED`** badge inside the Adaptive Gallery.
+- Includes all **Parts 1–10** features (DSLR 9-Point Multi-Point AF, Auto-Adaptive 60/90/120Hz Display Engine, Cinema 9-Blade Launch Animation, Full Predictive Navigation, Gallery Portrait Studio with Person Detection & Brush, 10-Bit HLG10 4K60 Video, Night Mode, Ultra HDR, 8-Frame Portrait, 50MP+ Full-Sensor HDR Super-Res) and the **Signed Release APK** GitHub Actions workflow.

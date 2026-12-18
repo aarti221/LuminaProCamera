@@ -255,10 +255,10 @@ class MediaExportManager(private val context: Context) {
         }
     }
 
-    fun createVideoOutputFile(): File {
+    fun createVideoOutputFile(prefix: String = "LUMINA_CINE"): File {
         val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "LuminaPro")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "LUMINA_CINE_${timestamp()}.mp4")
+        return File(dir, "${prefix}_${timestamp()}.mp4")
     }
 
     fun publishVideoToMediaStore(videoFile: File): Uri? {
@@ -470,7 +470,7 @@ class MediaExportManager(private val context: Context) {
     }
 
     private fun sidecarKeyFromName(displayName: String): String {
-        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return displayName.substringBeforeLast(".").replace(Regex("[^A-Za-z0-9_\-]"), "_")
     }
 
     fun getDisplayNameForUri(uri: Uri): String? {

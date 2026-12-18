@@ -38,6 +38,10 @@ class ProGpuVideoPlayerView(context: Context) : GLSurfaceView(context) {
     private var videoSurface: Surface? = null
     private var currentUri: Uri? = null
     private var isMuted: Boolean = false
+    @Volatile
+    private var trimStartMs: Int = 0
+    @Volatile
+    private var trimEndMs: Int = Int.MAX_VALUE
 
     var onPlaybackStateChanged: ((VideoPlaybackState) -> Unit)? = null
 
@@ -47,17 +51,24 @@ class ProGpuVideoPlayerView(context: Context) : GLSurfaceView(context) {
             if (mp != null) {
                 try {
                     if (mp.isPlaying) {
+                        val dur = mp.duration.coerceAtLeast(1)
+                        val curPos = mp.currentPosition
+                        val safeEnd = trimEndMs.coerceAtMost(dur)
+                        val safeStart = trimStartMs.coerceIn(0, (safeEnd - 150).coerceAtLeast(0))
+                        if (safeEnd < dur - 80 && curPos >= safeEnd) {
+                            mp.seekTo(safeStart)
+                        }
                         onPlaybackStateChanged?.invoke(
                             VideoPlaybackState(
                                 isPrepared = true,
                                 isPlaying = true,
                                 positionMs = mp.currentPosition,
-                                durationMs = mp.duration.coerceAtLeast(1),
+                                durationMs = dur,
                                 videoWidth = mp.videoWidth,
                                 videoHeight = mp.videoHeight
                             )
                         )
-                        mainHandler.postDelayed(this, 120L)
+                        mainHandler.postDelayed(this, 90L)
                     }
                 } catch (_: Exception) {
                 }
@@ -99,10 +110,33 @@ class ProGpuVideoPlayerView(context: Context) : GLSurfaceView(context) {
                 mainHandler.removeCallbacks(progressPoller)
                 emitState(isPlaying = false)
             } else {
+                val dur = mp.duration.coerceAtLeast(1)
+                val safeEnd = trimEndMs.coerceAtMost(dur)
+                val safeStart = trimStartMs.coerceIn(0, (safeEnd - 150).coerceAtLeast(0))
+                if (mp.currentPosition < safeStart || mp.currentPosition >= safeEnd - 80) {
+                    mp.seekTo(safeStart)
+                }
                 mp.start()
                 emitState(isPlaying = true)
                 mainHandler.removeCallbacks(progressPoller)
                 mainHandler.post(progressPoller)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setTrimRangeMs(startMs: Int, endMs: Int) {
+        trimStartMs = startMs.coerceAtLeast(0)
+        trimEndMs = endMs.coerceAtLeast(trimStartMs + 250)
+    }
+
+    fun pausePlayback() {
+        val mp = mediaPlayer ?: return
+        try {
+            if (mp.isPlaying) {
+                mp.pause()
+                mainHandler.removeCallbacks(progressPoller)
+                emitState(isPlaying = false)
             }
         } catch (_: Exception) {
         }
