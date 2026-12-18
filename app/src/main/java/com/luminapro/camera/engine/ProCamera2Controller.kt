@@ -1146,6 +1146,31 @@ class ProCamera2Controller(private val context: Context) {
         }
     }
 
+    /**
+     * Part 15: Low-latency 60Hz manual focus pull for Cinema Focus Rack A -> B transitions.
+     * Drives CONTROL_AF_MODE_OFF + LENS_FOCUS_DISTANCE directly on the active repeating session
+     * (works live while recording 4K video!).
+     */
+    fun setManualFocusDistanceFast(diopter: Float) {
+        val chars = currentCharacteristics ?: return
+        val maxD = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: return
+        if (maxD <= 0.1f) return
+        val clamped = diopter.coerceIn(0f, maxD)
+        currentManualParams = currentManualParams.copy(manualFocusDistance = clamped)
+
+        val handler = bgHandler ?: return
+        handler.post {
+            val builder = previewBuilder ?: return@post
+            val session = captureSession ?: return@post
+            try {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, clamped)
+                session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun updatePersonFocusLock(normalizedBox: RectF?) {
         val handler = bgHandler ?: return
         handler.post {

@@ -11,6 +11,7 @@ enum class CaptureMode(val label: String) {
     PORTRAIT_8F("PORTRAIT 8F"),
     CINEMATIC_VIDEO("CINEMATIC"),
     TIMELAPSE("TIMELAPSE"),
+    LONG_EXPOSURE("LONG EXP"),
     PRO("PRO")
 }
 
@@ -86,6 +87,31 @@ data class WaveformData(
         return columns == other.columns && rows == other.rows && grid.contentEquals(other.grid)
     }
     override fun hashCode(): Int = grid.contentHashCode()
+}
+
+// Part 15: Long-Exposure ND Simulator, Cinema Focus Rack A->B & Burst Stack Manager
+enum class LongExposureStyle(val label: String, val shortTag: String, val nativeMode: Int) {
+    SILKY_WATER("Silky Water ND", "SILKY", 0),
+    LIGHT_TRAILS("Light Trails", "TRAILS", 1)
+}
+
+enum class LongExposureFrames(val label: String, val frameCount: Int) {
+    SHORT_12("2s · 12F", 12),
+    MED_20("4s · 20F", 20),
+    LONG_32("8s · 32F", 32)
+}
+
+@Immutable
+data class FocusRackState(
+    val pointADiopter: Float? = null,
+    val pointBDiopter: Float? = null,
+    val durationSec: Float = 2.5f,
+    val isPulling: Boolean = false,
+    val pullProgress: Float = 0f,
+    val pullDirectionLabel: String = ""
+) {
+    val isReady: Boolean
+        get() = pointADiopter != null && pointBDiopter != null
 }
 
 @Immutable
@@ -507,6 +533,11 @@ data class CameraUiState(
     val cinemaShutterAngle: CinemaShutterAngle = CinemaShutterAngle.AUTO,
     val isBurstCapturing: Boolean = false,
     val burstCaptureCount: Int = 0,
+    // Part 15: Cinema Focus Rack A->B & Long-Exposure ND Simulator
+    val focusRack: FocusRackState = FocusRackState(),
+    val longExposureStyle: LongExposureStyle = LongExposureStyle.SILKY_WATER,
+    val longExposureFrames: LongExposureFrames = LongExposureFrames.MED_20,
+    val isCapturingLongExposure: Boolean = false,
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),

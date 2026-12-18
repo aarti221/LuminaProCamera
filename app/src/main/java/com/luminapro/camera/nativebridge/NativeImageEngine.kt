@@ -148,4 +148,26 @@ object NativeImageEngine {
         lutSize: Int,
         strength: Float
     ): Boolean
+
+    // Part 15: Streaming Long-Exposure ND Simulator (Silky Water + Light Trails)
+    external fun nativeCreateLongExpSession(
+        outWidth: Int,
+        outHeight: Int,
+        mode: Int
+    ): Long
+
+    external fun nativeAccumulateLongExpFrame(
+        sessionHandle: Long,
+        frameBitmap: Bitmap,
+        shiftX: Float,
+        shiftY: Float
+    ): Boolean
+
+    external fun nativeFinalizeLongExpSession(
+        sessionHandle: Long,
+        outputBitmap: Bitmap,
+        trailGlowBoost: Float = 1.0f
+    ): Boolean
+
+    external fun nativeDestroyLongExpSession(sessionHandle: Long)
 }

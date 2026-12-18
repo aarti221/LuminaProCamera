@@ -205,11 +205,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -1441,6 +1437,46 @@ fun CameraScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
+                        // Part 15: Live Cinema Focus Rack A <-> B Follow-Focus Bar
+                        if (state.capabilities.supportsFocusDistanceControl) {
+                            val rack = state.focusRack
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xB8090C12))
+                                    .border(1.dp, if (rack.isPulling) MintOptimal else SubtleBorder, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("RACK", color = MutedText, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                    val aLabel = rack.pointADiopter?.let { if (it < 0.12f) "A ∞" else String.format("A %.1fD", it) } ?: "SET A"
+                                    val bLabel = rack.pointBDiopter?.let { if (it < 0.12f) "B ∞" else String.format("B %.1fD", it) } ?: "SET B"
+                                    PillToggle(label = aLabel, active = rack.pointADiopter != null, accent = AppleGold) { viewModel.setFocusRackPointA() }
+                                    PillToggle(label = bLabel, active = rack.pointBDiopter != null, accent = CyanPeak) { viewModel.setFocusRackPointB() }
+                                    PillToggle(label = String.format("%.1fs", rack.durationSec), active = false, accent = Color.White) { viewModel.cycleFocusRackDuration() }
+                                    if (rack.isReady) {
+                                        PillToggle(label = "A → B", active = true, accent = MintOptimal) { viewModel.triggerFocusRackPull(toPointB = true) }
+                                        PillToggle(label = "B → A", active = true, accent = MintOptimal) { viewModel.triggerFocusRackPull(toPointB = false) }
+                                        PillToggle(label = "✕", active = false, accent = LeicaRed) { viewModel.clearFocusRack() }
+                                    }
+                                }
+                                if (rack.isPulling) {
+                                    LinearProgressIndicator(
+                                        progress = { rack.pullProgress },
+                                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                                        color = MintOptimal,
+                                        trackColor = Color.White.copy(alpha = 0.15f)
+                                    )
+                                }
+                            }
+                        }
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -1533,6 +1569,42 @@ fun CameraScreen(
                                     active = state.timelapseInterval == iv,
                                     accent = CyanPeak,
                                     onClick = { viewModel.setTimelapseInterval(iv) }
+                                )
+                            }
+                        }
+                    }
+                }
+                CaptureMode.LONG_EXPOSURE -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = "COMPUTATIONAL ND FILTER · ${state.longExposureStyle.label.uppercase()} (${state.longExposureFrames.label})",
+                            color = MintOptimal,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LongExposureStyle.entries.forEach { st ->
+                                PillToggle(
+                                    label = st.label,
+                                    active = state.longExposureStyle == st,
+                                    accent = if (st == LongExposureStyle.LIGHT_TRAILS) AppleGold else MintOptimal,
+                                    onClick = { viewModel.setLongExposureStyle(st) }
+                                )
+                            }
+                            LongExposureFrames.entries.forEach { fr ->
+                                PillToggle(
+                                    label = fr.label,
+                                    active = state.longExposureFrames == fr,
+                                    accent = CyanPeak,
+                                    onClick = { viewModel.setLongExposureFrames(fr) }
                                 )
                             }
                         }
@@ -1696,12 +1768,14 @@ fun CameraScreen(
                 // Precision Multi-Ring Optical Shutter Button (Tap to Shoot | Press & Hold for High-Speed Burst!)
                 val isVideo = state.mode == CaptureMode.CINEMATIC_VIDEO
                 val isTimelapse = state.mode == CaptureMode.TIMELAPSE
-                val isActivelyRecording = state.isRecordingVideo || state.isRecordingTimelapse
+                val isLongExp = state.mode == CaptureMode.LONG_EXPOSURE
+                val isActivelyRecording = state.isRecordingVideo || state.isRecordingTimelapse || state.isCapturingLongExposure
                 val supportsHoldBurst = (state.mode == CaptureMode.PHOTO || state.mode == CaptureMode.PRO) && state.selfTimer == SelfTimerOption.OFF
                 val ringColor = when {
                     state.isBurstCapturing -> AppleGold
                     isVideo || state.mode == CaptureMode.SUPER_RES_8K -> LeicaRed
                     isTimelapse -> CyanPeak
+                    isLongExp -> MintOptimal
                     state.mode == CaptureMode.NIGHT -> AppleGold
                     else -> Color.White
                 }
@@ -1709,9 +1783,10 @@ fun CameraScreen(
                     state.isBurstCapturing -> AppleGold
                     isVideo -> LeicaRed
                     isTimelapse -> CyanPeak
+                    isLongExp -> MintOptimal
                     else -> Color.White
                 }
-                val isProcessingState = rememberUpdatedState(state.isProcessing)
+                val isProcessingState = rememberUpdatedState(state.isProcessing && !state.isCapturingLongExposure)
                 val supportsBurstState = rememberUpdatedState(supportsHoldBurst)
 
                 Box(
@@ -1767,7 +1842,7 @@ fun CameraScreen(
                         Icon(
                             Icons.Rounded.Stop,
                             contentDescription = "Stop Recording",
-                            tint = if (isTimelapse) Color.Black else Color.White,
+                            tint = if (isTimelapse || isLongExp) Color.Black else Color.White,
                             modifier = Modifier.size(30.dp)
                         )
                     } else if (state.countdownRemainingSec > 0) {
@@ -1781,6 +1856,13 @@ fun CameraScreen(
                         Icon(
                             Icons.Rounded.Timelapse,
                             contentDescription = "Start Timelapse",
+                            tint = Color.Black,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    } else if (isLongExp) {
+                        Icon(
+                            Icons.Rounded.ShutterSpeed,
+                            contentDescription = "Long Exposure",
                             tint = Color.Black,
                             modifier = Modifier.size(28.dp)
                         )

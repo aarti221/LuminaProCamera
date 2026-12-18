@@ -634,6 +634,51 @@ struct NightStackSession {
     }
 };
 
+
+// =============================================================================
+// PART 15: STREAMING LONG-EXPOSURE & LIGHT-TRAIL ND SIMULATOR (C++17 NDK)
+// Mode 0 = Silky Water / Motion-Blur ND Stack (Temporal Average + Static Edge Lock)
+// Mode 1 = Light Trails / Star Trails (Denoised Base + Peak-Lighten Chromatic Trails)
+// =============================================================================
+struct LongExpSession {
+    int outW = 0;
+    int outH = 0;
+    int mode = 0; // 0 = Silky Water ND, 1 = Light Trails
+    int frameCount = 0;
+
+    std::vector<float> sumR;
+    std::vector<float> sumG;
+    std::vector<float> sumB;
+
+    // Peak-Lighten buffers (used in mode == 1 for glowing headlight/sparkler trails)
+    std::vector<float> peakR;
+    std::vector<float> peakG;
+    std::vector<float> peakB;
+    std::vector<float> peakLuma;
+
+    bool init(int w, int h, int m) {
+        outW = w;
+        outH = h;
+        mode = m;
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        try {
+            sumR.assign(n, 0.0f);
+            sumG.assign(n, 0.0f);
+            sumB.assign(n, 0.0f);
+            if (mode == 1) {
+                peakR.assign(n, 0.0f);
+                peakG.assign(n, 0.0f);
+                peakB.assign(n, 0.0f);
+                peakLuma.assign(n, 0.0f);
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            LOGE("LongExpSession alloc failed for %dx%d", w, h);
+            return false;
+        }
+    }
+};
+
 } // namespace
 
 extern "C" {
@@ -2510,6 +2555,170 @@ Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeApplyCube3dLut(
     AndroidBitmap_unlockPixels(env, dstBitmap);
     LOGI("Applied C++17 Trilinear .cube 3D LUT (%d^3, strength=%.2f) to %dx%d", n, blend, w, h);
     return JNI_TRUE;
+}
+
+
+
+// =============================================================================
+// PART 15: STREAMING LONG-EXPOSURE ND SIMULATOR & LIGHT-TRAILS JNI EXPORTS
+// =============================================================================
+JNIEXPORT jlong JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeCreateLongExpSession(
+        JNIEnv* /* env */,
+        jobject /* thiz */,
+        jint outWidth,
+        jint outHeight,
+        jint mode) {
+    if (outWidth <= 0 || outHeight <= 0) return 0L;
+    auto* s = new (std::nothrow) LongExpSession();
+    if (!s || !s->init(outWidth, outHeight, mode)) {
+        delete s;
+        return 0L;
+    }
+    LOGI("Created LongExpSession %dx%d mode=%d", outWidth, outHeight, mode);
+    return reinterpret_cast<jlong>(s);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeAccumulateLongExpFrame(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong sessionHandle,
+        jobject frameBitmap,
+        jfloat shiftX,
+        jfloat shiftY) {
+    auto* s = reinterpret_cast<LongExpSession*>(sessionHandle);
+    if (!s) return JNI_FALSE;
+
+    AndroidBitmapInfo srcInfo{};
+    if (AndroidBitmap_getInfo(env, frameBitmap, &srcInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    void* srcRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, frameBitmap, &srcRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+
+    const auto* srcPx = static_cast<const uint32_t*>(srcRaw);
+    const int srcW = static_cast<int>(srcInfo.width);
+    const int srcH = static_cast<int>(srcInfo.height);
+    const int outW = s->outW;
+    const int outH = s->outH;
+    const float scaleX = static_cast<float>(srcW) / static_cast<float>(outW);
+    const float scaleY = static_cast<float>(srcH) / static_cast<float>(outH);
+    const bool isTrails = (s->mode == 1);
+
+    parallelForRows(outH, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            float sy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f + shiftY;
+            size_t row = static_cast<size_t>(y) * outW;
+            for (int x = 0; x < outW; ++x) {
+                float sx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f + shiftX;
+                float r, g, b;
+                sampleBilinearRgba(srcPx, srcW, srcH, sx, sy, r, g, b);
+                size_t idx = row + x;
+
+                s->sumR[idx] += r;
+                s->sumG[idx] += g;
+                s->sumB[idx] += b;
+
+                if (isTrails) {
+                    // Peak-luminance Lighten blend preserves vivid red taillights & golden headlights!
+                    float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                    float peakCh = std::max(r, std::max(g, b));
+                    float energy = 0.65f * luma + 0.35f * peakCh;
+                    if (energy > s->peakLuma[idx]) {
+                        s->peakLuma[idx] = energy;
+                        s->peakR[idx] = r;
+                        s->peakG[idx] = g;
+                        s->peakB[idx] = b;
+                    }
+                }
+            }
+        }
+    });
+
+    s->frameCount++;
+    AndroidBitmap_unlockPixels(env, frameBitmap);
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeFinalizeLongExpSession(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong sessionHandle,
+        jobject outputBitmap,
+        jfloat trailGlowBoost) {
+    auto* s = reinterpret_cast<LongExpSession*>(sessionHandle);
+    if (!s || s->frameCount <= 0) return JNI_FALSE;
+
+    AndroidBitmapInfo outInfo{};
+    if (AndroidBitmap_getInfo(env, outputBitmap, &outInfo) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    if (static_cast<int>(outInfo.width) != s->outW || static_cast<int>(outInfo.height) != s->outH) return JNI_FALSE;
+
+    void* outRaw = nullptr;
+    if (AndroidBitmap_lockPixels(env, outputBitmap, &outRaw) != ANDROID_BITMAP_RESULT_SUCCESS) return JNI_FALSE;
+    auto* outPx = static_cast<uint32_t*>(outRaw);
+
+    const int w = s->outW;
+    const int h = s->outH;
+    const float invN = 1.0f / static_cast<float>(s->frameCount);
+    const bool isTrails = (s->mode == 1);
+    const float boost = clampf(trailGlowBoost, 0.0f, 1.5f);
+
+    parallelForRows(h, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                size_t idx = row + x;
+                float avgR = s->sumR[idx] * invN;
+                float avgG = s->sumG[idx] * invN;
+                float avgB = s->sumB[idx] * invN;
+
+                float r = avgR;
+                float g = avgG;
+                float b = avgB;
+
+                if (isTrails) {
+                    float avgLuma = 0.299f * avgR + 0.587f * avgG + 0.114f * avgB;
+                    float pkEnergy = s->peakLuma[idx];
+                    // Only blend peaks that rise clearly above the temporal-averaged background
+                    // so dark night skies stay silky & noise-free while light trails glow brightly!
+                    float diff = pkEnergy - avgLuma;
+                    float trailMask = clampf((diff - 18.0f) / 68.0f, 0.0f, 1.0f);
+                    trailMask = trailMask * trailMask * (3.0f - 2.0f * trailMask);
+                    float glow = 1.0f + 0.14f * boost * trailMask;
+                    r = (avgR * (1.0f - trailMask) + s->peakR[idx] * trailMask) * glow;
+                    g = (avgG * (1.0f - trailMask) + s->peakG[idx] * trailMask) * glow;
+                    b = (avgB * (1.0f - trailMask) + s->peakB[idx] * trailMask) * glow;
+                } else {
+                    // Subtle filmic micro-contrast polish for Silky Water ND stack
+                    float l = (0.299f * r + 0.587f * g + 0.114f * b) / 255.0f;
+                    float sCurve = l * l * (3.0f - 2.0f * l);
+                    float targetL = l + (sCurve - l) * 0.16f;
+                    float ratio = targetL / std::max(0.004f, l);
+                    r *= ratio;
+                    g *= ratio;
+                    b *= ratio;
+                }
+
+                outPx[idx] = (0xFFu << 24) |
+                             (static_cast<uint32_t>(toByte(b)) << 16) |
+                             (static_cast<uint32_t>(toByte(g)) << 8) |
+                             static_cast<uint32_t>(toByte(r));
+            }
+        }
+    });
+
+    AndroidBitmap_unlockPixels(env, outputBitmap);
+    LOGI("Finalized LongExpSession %dx%d (%d frames, mode=%d)", w, h, s->frameCount, s->mode);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_luminapro_camera_nativebridge_NativeImageEngine_nativeDestroyLongExpSession(
+        JNIEnv* /* env */,
+        jobject /* thiz */,
+        jlong sessionHandle) {
+    auto* s = reinterpret_cast<LongExpSession*>(sessionHandle);
+    delete s;
 }
 
 } // extern "C"

@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.content.IntentSender
 import android.net.Uri
 import android.util.Size
 import androidx.lifecycle.AndroidViewModel
@@ -71,6 +72,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timelapseTimerJob: Job? = null
     private var selfTimerJob: Job? = null
     private var burstCaptureJob: Job? = null
+    private var focusRackJob: Job? = null
+    @Volatile
+    private var stopLongExposureEarly: Boolean = false
     private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var onPreviewGeometryReady: ((Size, Int) -> Unit)? = null
@@ -830,6 +834,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
         _uiState.update { it.copy(isBurstCapturing = true, burstCaptureCount = 0) }
         burstCaptureJob?.cancel()
+        focusRackJob?.cancel()
+        val burstGroupId = (System.currentTimeMillis() / 1000L).toString().takeLast(6)
         burstCaptureJob = viewModelScope.launch(Dispatchers.Default) {
             var count = 0
             var lastUri: Uri? = null
@@ -843,7 +849,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         val saved = mediaExport.saveBitmap(
                             bitmap = graded,
                             format = OutputFormat.JPEG,
-                            prefix = String.format("LUMINA_BURST_%02d", count)
+                            prefix = String.format("LUMINA_BURST_G%s_%02d", burstGroupId, count)
                         )
                         if (saved != null) lastUri = saved
                         if (graded !== bmp) graded.recycle()
@@ -874,6 +880,292 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun stopHoldBurstCapture() {
         if (!_uiState.value.isBurstCapturing) return
         _uiState.update { it.copy(isBurstCapturing = false) }
+    }
+
+    // =========================================================================
+    // PART 15: CINEMA FOCUS RACK A <-> B PULL + LONG-EXPOSURE ND SIMULATOR + BURST PICKER
+    // =========================================================================
+    private fun currentLensDiopterOrDefault(): Float {
+        val st = _uiState.value
+        val maxD = st.capabilities.minFocusDistanceDiopters.coerceAtLeast(1.0f)
+        val cur = st.manualParams.manualFocusDistance ?: st.focusExposure.liveFocusDiopter ?: (maxD * 0.25f)
+        return cur.coerceIn(0f, maxD)
+    }
+
+    fun setFocusRackPointA() {
+        val d = currentLensDiopterOrDefault()
+        _uiState.update { it.copy(focusRack = it.focusRack.copy(pointADiopter = d)) }
+        showToast(if (d < 0.12f) "Focus Point A set: ∞ Infinity" else String.format("Focus Point A set: %.2fD", d))
+    }
+
+    fun setFocusRackPointB() {
+        val d = currentLensDiopterOrDefault()
+        _uiState.update { it.copy(focusRack = it.focusRack.copy(pointBDiopter = d)) }
+        showToast(if (d < 0.12f) "Focus Point B set: ∞ Infinity" else String.format("Focus Point B set: %.2fD", d))
+    }
+
+    fun clearFocusRack() {
+        focusRackJob?.cancel()
+        focusRackJob = null
+        _uiState.update {
+            it.copy(
+                focusRack = FocusRackState(durationSec = it.focusRack.durationSec),
+                manualParams = it.manualParams.copy(manualFocusDistance = null)
+            )
+        }
+        cameraController.updateControls(manualParams = _uiState.value.manualParams)
+        showToast("Focus Rack Cleared (AF Resumed)")
+    }
+
+    fun cycleFocusRackDuration() {
+        val cur = _uiState.value.focusRack.durationSec
+        val next = when {
+            cur < 2.0f -> 2.5f
+            cur < 3.5f -> 4.0f
+            else -> 1.5f
+        }
+        _uiState.update { it.copy(focusRack = it.focusRack.copy(durationSec = next)) }
+        showToast(String.format("Focus Rack Speed: %.1fs", next))
+    }
+
+    fun triggerFocusRackPull(toPointB: Boolean) {
+        val st = _uiState.value
+        val rack = st.focusRack
+        if (!st.capabilities.supportsFocusDistanceControl) {
+            showToast("Manual focus pull not supported on this lens")
+            return
+        }
+        val ptA = rack.pointADiopter
+        val ptB = rack.pointBDiopter
+        if (ptA == null || ptB == null) {
+            showToast("Set both Focus Point A and Point B first")
+            return
+        }
+
+        val startD = if (toPointB) ptA else ptB
+        val endD = if (toPointB) ptB else ptA
+        val dirLabel = if (toPointB) "A → B" else "B → A"
+        val durationMs = (rack.durationSec * 1000f).toLong().coerceIn(800L, 6000L)
+
+        focusRackJob?.cancel()
+        focusRackJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    focusRack = it.focusRack.copy(
+                        isPulling = true,
+                        pullProgress = 0f,
+                        pullDirectionLabel = dirLabel
+                    ),
+                    manualParams = it.manualParams.copy(manualFocusDistance = startD)
+                )
+            }
+            cameraController.setManualFocusDistanceFast(startD)
+            val t0 = System.currentTimeMillis()
+            try {
+                while (isActive) {
+                    val elapsed = System.currentTimeMillis() - t0
+                    val linearT = (elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    // Smooth Cinema Cubic Ease-In-Out curve (gentle feather at start & landing!)
+                    val easedT = if (linearT < 0.5f) {
+                        4f * linearT * linearT * linearT
+                    } else {
+                        val f = -2f * linearT + 2f
+                        1f - (f * f * f) / 2f
+                    }
+                    val curD = startD + (endD - startD) * easedT
+                    cameraController.setManualFocusDistanceFast(curD)
+                    _uiState.update {
+                        it.copy(
+                            focusRack = it.focusRack.copy(pullProgress = linearT),
+                            manualParams = it.manualParams.copy(manualFocusDistance = curD)
+                        )
+                    }
+                    if (linearT >= 1f) break
+                    delay(16L)
+                }
+            } finally {
+                _uiState.update {
+                    it.copy(focusRack = it.focusRack.copy(isPulling = false, pullProgress = 0f))
+                }
+            }
+        }
+    }
+
+    fun setLongExposureStyle(style: LongExposureStyle) {
+        _uiState.update { it.copy(longExposureStyle = style) }
+        showToast("Long Exposure: ${style.label}")
+    }
+
+    fun setLongExposureFrames(frames: LongExposureFrames) {
+        _uiState.update { it.copy(longExposureFrames = frames) }
+        showToast("Long Exposure: ${frames.label}")
+    }
+
+    fun stopLongExposureEarlyNow() {
+        if (_uiState.value.isCapturingLongExposure) {
+            stopLongExposureEarly = true
+            showToast("Finishing Long Exposure...")
+        }
+    }
+
+    private fun runLongExposureNdCapture() {
+        val state = _uiState.value
+        val style = state.longExposureStyle
+        val targetFrames = state.longExposureFrames.frameCount
+        stopLongExposureEarly = false
+
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    isCapturingLongExposure = true,
+                    processingTitle = "${style.label} (0/$targetFrames)",
+                    processingSubtitle = "Hold steady • Tap Shutter to finish early",
+                    processingProgress = 0.04f
+                )
+            }
+
+            var sessionHandle = 0L
+            var refProxy: Bitmap? = null
+            var outW = 0
+            var outH = 0
+            var merged = 0
+
+            try {
+                for (i in 0 until targetFrames) {
+                    if (stopLongExposureEarly && merged >= 3) break
+                    val frame = cameraController.captureSingleFastBurstFrame(maxDecodeDimension = 2600) ?: continue
+                    try {
+                        if (sessionHandle == 0L) {
+                            outW = frame.width
+                            outH = frame.height
+                            sessionHandle = NativeImageEngine.nativeCreateLongExpSession(outW, outH, style.nativeMode)
+                            if (sessionHandle == 0L) {
+                                finishCapture(null, "Not enough free RAM for Long Exposure")
+                                return@launch
+                            }
+                            refProxy = Bitmap.createScaledBitmap(frame, 480, ((480f * frame.height) / frame.width.coerceAtLeast(1)).roundToInt().coerceAtLeast(120), true)
+                            NativeImageEngine.nativeAccumulateLongExpFrame(sessionHandle, frame, 0f, 0f)
+                            merged++
+                        } else {
+                            var dx = 0f
+                            var dy = 0f
+                            val rp = refProxy
+                            if (rp != null) {
+                                val curProxy = Bitmap.createScaledBitmap(frame, rp.width, rp.height, true)
+                                val outXY = FloatArray(2)
+                                NativeImageEngine.nativeEstimateGradientShift(rp, curProxy, outXY)
+                                curProxy.recycle()
+                                dx = outXY[0] * (frame.width.toFloat() / rp.width.toFloat())
+                                dy = outXY[1] * (frame.height.toFloat() / rp.height.toFloat())
+                            }
+                            NativeImageEngine.nativeAccumulateLongExpFrame(sessionHandle, frame, dx, dy)
+                            merged++
+                        }
+                    } finally {
+                        if (!frame.isRecycled) frame.recycle()
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = "${style.label} ($merged/$targetFrames)",
+                            processingSubtitle = if (style == LongExposureStyle.LIGHT_TRAILS) "Painting light ribbons..." else "Smoothing water & motion...",
+                            processingProgress = 0.08f + 0.80f * (merged.toFloat() / targetFrames.toFloat())
+                        )
+                    }
+                    delay(if (targetFrames >= 30) 110L else 70L)
+                }
+
+                refProxy?.let { if (!it.isRecycled) it.recycle() }
+                refProxy = null
+
+                if (sessionHandle == 0L || merged == 0) {
+                    finishCapture(null, "Long Exposure captured 0 frames")
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        processingTitle = "Finalizing ${style.label}...",
+                        processingSubtitle = "Applying ${state.colorProfile.label}",
+                        processingProgress = 0.92f
+                    )
+                }
+
+                val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                val ok = NativeImageEngine.nativeFinalizeLongExpSession(
+                    sessionHandle = sessionHandle,
+                    outputBitmap = outBmp,
+                    trailGlowBoost = if (style == LongExposureStyle.LIGHT_TRAILS) 1.0f else 0.0f
+                )
+                NativeImageEngine.nativeDestroyLongExpSession(sessionHandle)
+                sessionHandle = 0L
+
+                val finalBmp = if (ok) applyColorProfile(outBmp, state.colorProfile) else outBmp
+                val prefix = if (style == LongExposureStyle.LIGHT_TRAILS) "LUMINA_TRAILS_${merged}F" else "LUMINA_ND_${merged}F"
+                val uri = mediaExport.saveBitmap(
+                    bitmap = finalBmp,
+                    format = state.outputFormat,
+                    prefix = prefix,
+                    exifDescription = "${style.label} ($merged aligned frames)"
+                )
+                if (finalBmp !== outBmp) finalBmp.recycle()
+                outBmp.recycle()
+
+                _uiState.update { it.copy(isCapturingLongExposure = false) }
+                finishCapture(uri, "Saved ${style.label} ($merged frames)!")
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isCapturingLongExposure = false) }
+                finishCapture(null, "Long Exposure Error: ${e.message}")
+            } finally {
+                stopLongExposureEarly = false
+                refProxy?.let { if (!it.isRecycled) it.recycle() }
+                if (sessionHandle != 0L) NativeImageEngine.nativeDestroyLongExpSession(sessionHandle)
+                _uiState.update { it.copy(isCapturingLongExposure = false) }
+            }
+        }
+    }
+
+    /**
+     * Part 15: Evaluates sharpness & exposure balance for every photo in a Burst Stack using C++17 NDK
+     * and returns a map of URI -> composite quality score (higher = sharper & cleaner!).
+     */
+    suspend fun scoreBurstStackSharpness(items: List<GalleryMediaItem>): Map<Uri, Float> = withContext(Dispatchers.Default) {
+        val scores = mutableMapOf<Uri, Float>()
+        for (media in items) {
+            val proxy = mediaExport.decodeThumbnailCached(media.uri, maxDimension = 540)
+            if (proxy != null) {
+                val m = FloatArray(4)
+                NativeImageEngine.nativeComputeSharpnessAndExposure(proxy, m)
+                val sharpness = m[0].coerceAtLeast(0f)
+                val luma = m[1]
+                val clip = m[2]
+                val crush = m[3]
+                val quality = sharpness * (1f - clip * 0.45f - crush * 0.45f) * (1f - abs(luma - 0.5f) * 0.4f)
+                scores[media.uri] = quality
+            } else {
+                scores[media.uri] = 0f
+            }
+        }
+        scores
+    }
+
+    fun deleteMediaBatch(
+        uris: List<Uri>,
+        onNeedConsent: (IntentSender) -> Unit,
+        onComplete: (Int) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val (deleted, sender) = mediaExport.deleteMediaUris(uris)
+            if (deleted > 0) refreshGallery()
+            withContext(Dispatchers.Main) {
+                if (sender != null) {
+                    onNeedConsent(sender)
+                } else {
+                    onComplete(deleted)
+                }
+            }
+        }
     }
 
     fun toggleLogToRec709Assist() {
@@ -1283,6 +1575,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onShutterPressed() {
         val state = _uiState.value
+        if (state.isCapturingLongExposure) {
+            stopLongExposureEarlyNow()
+            return
+        }
         if (state.isProcessing || isDslrFocusingNow) return
 
         // If countdown is already running, tapping shutter cancels it immediately!
@@ -1391,6 +1687,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             CaptureMode.PHOTO, CaptureMode.PRO -> runSingleOrRawCapture()
             CaptureMode.CINEMATIC_VIDEO -> toggleVideoRecording()
             CaptureMode.TIMELAPSE -> toggleTimelapseRecording()
+            CaptureMode.LONG_EXPOSURE -> runLongExposureNdCapture()
         }
     }
 

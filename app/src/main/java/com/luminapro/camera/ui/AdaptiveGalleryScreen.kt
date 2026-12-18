@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -83,6 +84,59 @@ private fun formatDurationTenthsMs(ms: Long): String {
     return String.format("%d:%02d.%d", mins, secs, tenths)
 }
 
+private data class GalleryGridEntry(
+    val key: String,
+    val primary: GalleryMediaItem,
+    val burstItems: List<GalleryMediaItem> = emptyList()
+) {
+    val isBurstStack: Boolean get() = burstItems.size > 1
+}
+
+private fun extractBurstGroupId(displayName: String): String? {
+    val m = Regex("LUMINA_BURST_G([0-9]+)_").find(displayName)
+    return m?.groupValues?.getOrNull(1)
+}
+
+private fun buildGroupedGalleryEntries(items: List<GalleryMediaItem>): List<GalleryGridEntry> {
+    val out = mutableListOf<GalleryGridEntry>()
+    var i = 0
+    while (i < items.size) {
+        val cur = items[i]
+        if (!cur.isVideo && cur.displayName.startsWith("LUMINA_BURST_")) {
+            val curGroup = extractBurstGroupId(cur.displayName)
+            val stack = mutableListOf(cur)
+            var j = i + 1
+            while (j < items.size) {
+                val nxt = items[j]
+                if (!nxt.isVideo && nxt.displayName.startsWith("LUMINA_BURST_")) {
+                    val nxtGroup = extractBurstGroupId(nxt.displayName)
+                    val sameGroup = if (curGroup != null && nxtGroup != null) {
+                        curGroup == nxtGroup
+                    } else {
+                        kotlin.math.abs(cur.dateAddedSec - nxt.dateAddedSec) <= 15L
+                    }
+                    if (sameGroup) {
+                        stack.add(nxt)
+                        j++
+                        continue
+                    }
+                }
+                break
+            }
+            if (stack.size > 1) {
+                out.add(GalleryGridEntry("burst_${cur.uri}", stack.first(), stack))
+            } else {
+                out.add(GalleryGridEntry(cur.uri.toString(), cur))
+            }
+            i = j
+        } else {
+            out.add(GalleryGridEntry(cur.uri.toString(), cur))
+            i++
+        }
+    }
+    return out
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AdaptiveGalleryScreen(
@@ -93,6 +147,17 @@ fun AdaptiveGalleryScreen(
 ) {
     val items by viewModel.galleryItems.collectAsState()
     var activeFilter by remember { mutableStateOf(GalleryMediaFilter.ALL) }
+    var activeBurstStack by remember { mutableStateOf<List<GalleryMediaItem>?>(null) }
+
+    val deleteConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            activeBurstStack = null
+            viewModel.refreshGallery()
+            viewModel.showToast("Kept Best Shot & Cleaned Up Burst Extras!")
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.refreshGallery()
@@ -105,6 +170,7 @@ fun AdaptiveGalleryScreen(
             GalleryMediaFilter.VIDEOS -> items.filter { it.isVideo }
         }
     }
+    val groupedEntries = remember(filteredItems) { buildGroupedGalleryEntries(filteredItems) }
 
     val columns = when (widthSizeClass) {
         WindowWidthSizeClass.Compact -> 3
@@ -186,15 +252,52 @@ fun AdaptiveGalleryScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    items(filteredItems, key = { it.uri.toString() }) { media ->
+                    items(groupedEntries, key = { it.key }) { entry ->
                         GalleryThumbnailTile(
-                            item = media,
+                            item = entry.primary,
+                            burstCount = if (entry.isBurstStack) entry.burstItems.size else 0,
                             viewModel = viewModel,
-                            onClick = { onOpenMediaItem(media) }
+                            onClick = {
+                                if (entry.isBurstStack) {
+                                    activeBurstStack = entry.burstItems
+                                } else {
+                                    onOpenMediaItem(entry.primary)
+                                }
+                            }
                         )
                     }
                 }
             }
+        }
+
+        // Part 15: Interactive Best-Shot Burst Picker & Stack Manager Overlay
+        activeBurstStack?.let { stack ->
+            BurstBestShotPickerOverlay(
+                burstItems = stack,
+                viewModel = viewModel,
+                onDismiss = { activeBurstStack = null },
+                onEditSelected = { picked ->
+                    activeBurstStack = null
+                    onOpenMediaItem(picked)
+                },
+                onKeepSelectedAndDeleteOthers = { kept ->
+                    val extras = stack.filter { it.uri != kept.uri }.map { it.uri }
+                    if (extras.isEmpty()) {
+                        activeBurstStack = null
+                    } else {
+                        viewModel.deleteMediaBatch(
+                            uris = extras,
+                            onNeedConsent = { sender ->
+                                deleteConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                            },
+                            onComplete = { delCount ->
+                                activeBurstStack = null
+                                viewModel.showToast("Kept Best Shot & Deleted $delCount extra burst frames!")
+                            }
+                        )
+                    }
+                }
+            )
         }
     }
 }
@@ -202,6 +305,7 @@ fun AdaptiveGalleryScreen(
 @Composable
 private fun GalleryThumbnailTile(
     item: GalleryMediaItem,
+    burstCount: Int = 0,
     viewModel: CameraViewModel,
     onClick: () -> Unit
 ) {
@@ -297,10 +401,29 @@ private fun GalleryThumbnailTile(
                 }
             }
         } else {
+            if (burstCount > 1) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(AppleGold)
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "BURST ($burstCount)",
+                        color = Color.Black,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
             val isUhdr = item.displayName.contains("UHDR")
             val isNight = item.displayName.contains("NIGHT")
             val isDual = item.displayName.contains("DUAL")
-            if (isRefocusable || isUhdr || isNight || isDual || item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
+            val isTrails = item.displayName.contains("TRAILS")
+            val isNd = item.displayName.contains("LUMINA_ND_")
+            if (isRefocusable || isUhdr || isNight || isDual || isTrails || isNd || item.displayName.contains("HDR") || item.displayName.contains("8K") || item.displayName.contains("PORTRAIT")) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -311,6 +434,8 @@ private fun GalleryThumbnailTile(
                 ) {
                     val badge = when {
                         isRefocusable -> "f/ PORTRAIT"
+                        isTrails -> "LIGHT TRAILS"
+                        isNd -> "ND SILKY"
                         isUhdr && isNight -> "NIGHT UHDR"
                         isUhdr -> "ULTRA HDR"
                         isNight -> "NIGHT"
@@ -321,10 +446,214 @@ private fun GalleryThumbnailTile(
                     }
                     Text(
                         text = badge,
-                        color = if (isRefocusable || isUhdr) MintOptimal else AppleGold,
+                        color = if (isRefocusable || isUhdr || isNd) MintOptimal else AppleGold,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold
                     )
+                }
+            }
+        }
+    }
+}
+
+
+// =============================================================================
+// PART 15: BEST-SHOT BURST PICKER & STACK MANAGER (C++17 AI SHARPNESS SCORING!)
+// =============================================================================
+@Composable
+private fun BurstBestShotPickerOverlay(
+    burstItems: List<GalleryMediaItem>,
+    viewModel: CameraViewModel,
+    onDismiss: () -> Unit,
+    onEditSelected: (GalleryMediaItem) -> Unit,
+    onKeepSelectedAndDeleteOthers: (GalleryMediaItem) -> Unit
+) {
+    var selectedIdx by remember(burstItems) { mutableIntStateOf(0) }
+    var scores by remember(burstItems) { mutableStateOf<Map<android.net.Uri, Float>>(emptyMap()) }
+    var bestIdx by remember(burstItems) { mutableIntStateOf(0) }
+    var isScoring by remember(burstItems) { mutableStateOf(true) }
+    var previewBmp by remember { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(burstItems) {
+        isScoring = true
+        val computed = viewModel.scoreBurstStackSharpness(burstItems)
+        scores = computed
+        val winner = burstItems.indices.maxByOrNull { idx -> computed[burstItems[idx].uri] ?: 0f } ?: 0
+        bestIdx = winner
+        selectedIdx = winner
+        isScoring = false
+    }
+
+    val currentItem = burstItems.getOrElse(selectedIdx) { burstItems.first() }
+
+    LaunchedEffect(currentItem.uri) {
+        previewBmp = withContext(Dispatchers.IO) {
+            viewModel.mediaExport.decodeBitmap(currentItem.uri, maxDimension = 1400)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xF505070B))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close Burst Picker", tint = Color.White)
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "Burst Best-Shot Picker (${selectedIdx + 1}/${burstItems.size})",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (isScoring) "C++17 Analyzing Sharpness..." else if (selectedIdx == bestIdx) "★ AI Crowned Sharpest Frame" else "Tap ★ frame for AI Best Shot",
+                        color = if (selectedIdx == bestIdx) MintOptimal else AppleGold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                TextButton(onClick = { onEditSelected(currentItem) }) {
+                    Text("Edit", color = AppleGold, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+
+            // Large Preview Stage
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                previewBmp?.let { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = currentItem.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(14.dp))
+                    )
+                } ?: CircularProgressIndicator(color = AppleGold)
+
+                if (!isScoring) {
+                    val sc = scores[currentItem.uri] ?: 0f
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selectedIdx == bestIdx) MintOptimal else Color(0xCC000000))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (selectedIdx == bestIdx) "★ AI BEST • Sharpness ${sc.toInt()}" else "Frame #${selectedIdx + 1} • Sharpness ${sc.toInt()}",
+                            color = if (selectedIdx == bestIdx) Color.Black else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+
+            // Filmstrip Scrubber of All Burst Frames
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                burstItems.forEachIndexed { idx, media ->
+                    var thumb by remember(media.uri) { mutableStateOf<Bitmap?>(null) }
+                    LaunchedEffect(media.uri) {
+                        thumb = withContext(Dispatchers.IO) {
+                            viewModel.mediaExport.decodeThumbnailCached(media.uri, maxDimension = 200)
+                        }
+                    }
+                    val isSel = idx == selectedIdx
+                    val isBest = !isScoring && idx == bestIdx
+                    Box(
+                        modifier = Modifier
+                            .size(width = 68.dp, height = 84.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF151822))
+                            .border(
+                                width = if (isSel) 2.5.dp else 1.dp,
+                                color = when {
+                                    isSel -> AppleGold
+                                    isBest -> MintOptimal
+                                    else -> SubtleBorder
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { selectedIdx = idx }
+                    ) {
+                        thumb?.let { b ->
+                            Image(
+                                bitmap = b.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        if (isBest) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(3.dp)
+                                    .clip(CircleShape)
+                                    .background(MintOptimal)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            ) {
+                                Text("★", color = Color.Black, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(3.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xCC000000))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text("#${idx + 1}", color = Color.White, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Bottom Action Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { onEditSelected(currentItem) },
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AppleGold)
+                ) {
+                    Text("Edit Selected", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                Button(
+                    onClick = { onKeepSelectedAndDeleteOthers(currentItem) },
+                    modifier = Modifier.weight(1.35f).height(44.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = MintOptimal, contentColor = Color.Black)
+                ) {
+                    Text("Keep #${selectedIdx + 1} & Clean Up (${burstItems.size - 1})", fontWeight = FontWeight.ExtraBold, fontSize = 11.5.sp)
                 }
             }
         }
@@ -424,11 +753,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()

@@ -3,6 +3,7 @@ package com.luminapro.camera.storage
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Gainmap
@@ -563,5 +564,33 @@ class MediaExportManager(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Part 15: Deletes a batch of MediaStore URIs (used by Best-Shot Burst Picker).
+     * Returns (deletedCount, pendingConsentIntentSenderIfRequired).
+     */
+    fun deleteMediaUris(uris: List<Uri>): Pair<Int, IntentSender?> {
+        if (uris.isEmpty()) return 0 to null
+        var deleted = 0
+        val needsConsent = mutableListOf<Uri>()
+        for (uri in uris) {
+            try {
+                val rows = context.contentResolver.delete(uri, null, null)
+                if (rows > 0) deleted++ else needsConsent.add(uri)
+            } catch (_: SecurityException) {
+                needsConsent.add(uri)
+            } catch (_: Exception) {
+            }
+        }
+        if (needsConsent.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return try {
+                val pi = MediaStore.createDeleteRequest(context.contentResolver, needsConsent)
+                deleted to pi.intentSender
+            } catch (_: Exception) {
+                deleted to null
+            }
+        }
+        return deleted to null
     }
 }
