@@ -14,6 +14,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
@@ -1973,7 +1974,7 @@ class ProCamera2Controller(private val context: Context) {
                     override fun onCaptureFailed(
                         session: CameraCaptureSession,
                         request: CaptureRequest,
-                        failure: CameraCaptureSession.CaptureFailure
+                        failure: CaptureFailure
                     ) {
                         if (!captureError.isCompleted) {
                             captureError.complete("Camera2 capture failed: reason=${failure.reason}, sequence=${failure.sequenceId}")
@@ -2054,7 +2055,7 @@ class ProCamera2Controller(private val context: Context) {
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
-                    failure: CameraCaptureSession.CaptureFailure
+                    failure: CaptureFailure
                 ) {
                     if (!deferred.isCompleted) deferred.complete(null)
                 }
