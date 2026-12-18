@@ -100,7 +100,8 @@ class CubeLutData(
 
 class CubeLutManager(private val context: Context) {
 
-    private val lutCache = mutableMapOf<String, CubeLutData>()
+    // Accessed from IO (import/select), Default (gallery render/export) and Main threads.
+    private val lutCache = java.util.concurrent.ConcurrentHashMap<String, CubeLutData>()
 
     private fun lutDir(): File {
         val dir = File(context.filesDir, "custom_cube_luts")
@@ -212,7 +213,7 @@ class CubeLutManager(private val context: Context) {
         return try {
             BufferedReader(InputStreamReader(file.inputStream())).use { br ->
                 var lineCount = 0
-                while (lineCount < 80) {
+                while (lineCount < 512) {
                     val line = br.readLine() ?: break
                     lineCount++
                     val trimmed = line.trim()
