@@ -1,6 +1,9 @@
 package com.luminapro.camera.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.graphics.Bitmap
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -92,6 +95,13 @@ fun CameraScreen(
             viewModel.importCubeLutFromUri(uri)
         }
     }
+    val locationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true) ||
+            (grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true)
+        viewModel.toggleGpsGeoTagging(hasLocationPermission = granted)
+    }
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -158,7 +168,9 @@ fun CameraScreen(
         state.falseColorEnabled,
         state.customLutStrength,
         state.scopeMode,
-        state.anamorphicMode
+        state.anamorphicMode,
+        state.dualCamLayout,
+        state.isDualCamStreamActive
     ) {
         state.toGpuPreviewConfig()
     }
@@ -205,11 +217,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -357,6 +365,12 @@ fun CameraScreen(
                             viewModel.onSurfaceAvailable(st, onGeometryReady = { previewSize, sensorOri ->
                                 updateStreamGeometry(previewSize, sensorOri)
                             })
+                        }
+                        renderer.onPipSurfaceTextureReady = { pipSt ->
+                            viewModel.onPipSurfaceTextureAvailable(pipSt)
+                        }
+                        viewModel.onRequestPipSnapshot = { cb ->
+                            capturePipFrameForComposite(cb)
                         }
                         renderer.onHistogramReady = { hist ->
                             viewModel.onLiveHistogramUpdated(hist)
@@ -986,6 +1000,28 @@ fun CameraScreen(
                             onClick = { viewModel.cycleAnamorphicMode() }
                         )
                         PillToggle(
+                            label = if (state.dualCamLayout == DualCamLayout.OFF) "DUAL PiP" else "DUAL ${state.dualCamLayout.shortTag}",
+                            active = state.isDualCamStreamActive && state.dualCamLayout != DualCamLayout.OFF,
+                            accent = AppleGold,
+                            onClick = { viewModel.cycleDualCamLayout() }
+                        )
+                        PillToggle(
+                            label = if (state.gpsGeoTagEnabled) "GPS ON" else "GPS TAG",
+                            active = state.gpsGeoTagEnabled,
+                            accent = MintOptimal,
+                            onClick = {
+                                val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                                if (hasLoc || state.gpsGeoTagEnabled) {
+                                    viewModel.toggleGpsGeoTagging(hasLocationPermission = true)
+                                } else {
+                                    locationPermLauncher.launch(
+                                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                                    )
+                                }
+                            }
+                        )
+                        PillToggle(
                             label = if (state.dslrAf.enabled) "9-PT AF" else "AF SPOT",
                             active = state.dslrAf.enabled,
                             accent = MintOptimal,
@@ -1524,6 +1560,25 @@ fun CameraScreen(
                                 active = activeMic?.isExternal == true,
                                 accent = CyanPeak,
                                 onClick = { viewModel.cycleMicrophone() }
+                            )
+                            val gainVal = state.audioConfig.gainDb
+                            PillToggle(
+                                label = if (gainVal >= 0) "+${gainVal}dB" else "${gainVal}dB",
+                                active = gainVal != 0,
+                                accent = AppleGold,
+                                onClick = { viewModel.cycleAudioGainDb() }
+                            )
+                            PillToggle(
+                                label = if (state.audioConfig.noiseSuppressorEnabled) "NR ON" else "RAW AUD",
+                                active = state.audioConfig.noiseSuppressorEnabled,
+                                accent = MintOptimal,
+                                onClick = { viewModel.toggleAudioNoiseSuppressor() }
+                            )
+                            PillToggle(
+                                label = "WIND",
+                                active = state.audioConfig.windHighPassEnabled,
+                                accent = CyanPeak,
+                                onClick = { viewModel.toggleAudioWindFilter() }
                             )
                             Text("BITRATE", color = MutedText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                             PillToggle(

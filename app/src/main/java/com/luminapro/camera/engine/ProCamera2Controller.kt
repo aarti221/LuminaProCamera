@@ -36,6 +36,7 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
+import com.luminapro.camera.model.AudioCaptureConfig
 import com.luminapro.camera.model.CameraLensOption
 import com.luminapro.camera.model.ExposurePriorityMode
 import com.luminapro.camera.model.FlashSetting
@@ -106,6 +107,11 @@ class ProCamera2Controller(private val context: Context) {
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+
+    // Part 16: Concurrent Secondary PiP Camera Device & Session
+    private var pipCameraDevice: CameraDevice? = null
+    private var pipCaptureSession: CameraCaptureSession? = null
+    private var pipPreviewSurface: Surface? = null
     private var previewBuilder: CaptureRequest.Builder? = null
     private var currentCharacteristics: CameraCharacteristics? = null
     private var currentCameraId: String = "0"
@@ -592,6 +598,7 @@ class ProCamera2Controller(private val context: Context) {
             supportsFocusDistanceControl = supportsFocusControl,
             supportsHardwareLowLightBoost = supportsHwLowLightBoost,
             supportsUltraHdrGainmap = supportsUltraHdr,
+            supportsDualCameraPip = findConcurrentPartnerCameraId(id) != null,
             minFocusDistanceDiopters = minFocusDiopters,
             isoRangeMin = isoRange?.lower ?: 50,
             isoRangeMax = isoRange?.upper ?: 3200,
@@ -2163,6 +2170,7 @@ class ProCamera2Controller(private val context: Context) {
         resolution: VideoResolution,
         targetFps: Int,
         preferredAudioDevice: AudioDeviceInfo? = null,
+        audioConfig: AudioCaptureConfig = AudioCaptureConfig(),
         onError: (String) -> Unit
     ): Boolean {
         val device = cameraDevice ?: return false
@@ -2192,7 +2200,16 @@ class ProCamera2Controller(private val context: Context) {
 
         return try {
             recorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
+                val audioSrc = when {
+                    audioConfig.noiseSuppressorEnabled && audioConfig.windHighPassEnabled -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    audioConfig.noiseSuppressorEnabled -> MediaRecorder.AudioSource.CAMCORDER
+                    else -> MediaRecorder.AudioSource.UNPROCESSED
+                }
+                try {
+                    setAudioSource(audioSrc)
+                } catch (_: Exception) {
+                    setAudioSource(MediaRecorder.AudioSource.MIC)
+                }
                 setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setOutputFile(outputFile.absolutePath)
@@ -2441,7 +2458,128 @@ class ProCamera2Controller(private val context: Context) {
             ?: Range(30, 30)
     }
 
+    /**
+     * Part 16: Finds a hardware-supported concurrent partner camera (opposite facing preferred)
+     * via Android 11+ CameraManager.concurrentCameraIds.
+     */
+    fun findConcurrentPartnerCameraId(primaryId: String = currentCameraId): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return try {
+            val sets = cameraManager.concurrentCameraIds
+            val primaryFacing = cameraManager.getCameraCharacteristics(primaryId)
+                .get(CameraCharacteristics.LENS_FACING)
+            var fallbackPartner: String? = null
+            for (combo in sets) {
+                if (combo.contains(primaryId) && combo.size >= 2) {
+                    for (other in combo) {
+                        if (other == primaryId) continue
+                        val otherFacing = cameraManager.getCameraCharacteristics(other)
+                            .get(CameraCharacteristics.LENS_FACING)
+                        if (otherFacing != primaryFacing) return other
+                        if (fallbackPartner == null) fallbackPartner = other
+                    }
+                }
+            }
+            fallbackPartner
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    fun openSecondaryPipCamera(
+        pipSurfaceTexture: SurfaceTexture,
+        onReady: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        closeSecondaryPipCamera()
+        val partnerId = findConcurrentPartnerCameraId(currentCameraId)
+            ?: selectCameraId(!isFront)
+        if (partnerId == null || partnerId == currentCameraId) {
+            onError("Dual-Camera PiP not available on this device")
+            return
+        }
+        startBackgroundThread()
+        val handler = bgHandler ?: return
+        try {
+            val chars = cameraManager.getCameraCharacteristics(partnerId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(SurfaceTexture::class.java)
+            // Keep secondary concurrent stream <= 720p so OEM ISPs accept dual streams cleanly!
+            val pipSize = sizes?.firstOrNull { it.width == 1280 && it.height == 720 }
+                ?: sizes?.filter { it.width <= 1280 && it.height <= 960 }?.maxByOrNull { it.width * it.height }
+                ?: Size(960, 720)
+
+            pipSurfaceTexture.setDefaultBufferSize(pipSize.width, pipSize.height)
+            val surf = Surface(pipSurfaceTexture)
+            pipPreviewSurface = surf
+
+            cameraManager.openCamera(partnerId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    pipCameraDevice = device
+                    try {
+                        val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(surf)
+                            set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                        }
+                        device.createCaptureSession(
+                            listOf(surf),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    if (pipCameraDevice == null) return
+                                    pipCaptureSession = session
+                                    try {
+                                        session.setRepeatingRequest(b.build(), null, handler)
+                                        onReady()
+                                    } catch (e: Exception) {
+                                        closeSecondaryPipCamera()
+                                        onError("Dual-Cam stream failed: ${e.message}")
+                                    }
+                                }
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    closeSecondaryPipCamera()
+                                    onError("Device ISP rejected concurrent Dual-Camera stream")
+                                }
+                            },
+                            handler
+                        )
+                    } catch (e: Exception) {
+                        closeSecondaryPipCamera()
+                        onError("Dual-Cam session error: ${e.message}")
+                    }
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    closeSecondaryPipCamera()
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    closeSecondaryPipCamera()
+                    onError("Concurrent Dual-Cam not supported by hardware HAL ($error)")
+                }
+            }, handler)
+        } catch (e: Exception) {
+            closeSecondaryPipCamera()
+            onError("Could not open secondary camera: ${e.message}")
+        }
+    }
+
+    fun closeSecondaryPipCamera() {
+        try {
+            pipCaptureSession?.close()
+            pipCaptureSession = null
+            pipCameraDevice?.close()
+            pipCameraDevice = null
+            pipPreviewSurface?.release()
+            pipPreviewSurface = null
+        } catch (_: Exception) {
+        }
+    }
+
     fun closeCamera() {
+        closeSecondaryPipCamera()
         cancelFocusTimers()
         try {
             captureSession?.close()

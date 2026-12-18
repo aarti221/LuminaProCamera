@@ -114,6 +114,48 @@ data class FocusRackState(
         get() = pointADiopter != null && pointBDiopter != null
 }
 
+// Part 16: Pro Audio Gain/Noise Gate, Dual-Cam PiP Vlogging & EXIF GPS Inspector
+enum class DualCamLayout(val label: String, val shortTag: String, val shaderCode: Int) {
+    OFF("Dual-Cam OFF", "OFF", 0),
+    PIP_TOP_RIGHT("PiP Corner", "PiP", 1),
+    PIP_BOTTOM_RIGHT("PiP Low", "PiP↓", 2),
+    SPLIT_50_50("Split 50/50", "SPLIT", 3)
+}
+
+@Immutable
+data class AudioCaptureConfig(
+    val gainDb: Int = 0, // -6, 0, +6, +12 dB
+    val noiseSuppressorEnabled: Boolean = true,
+    val windHighPassEnabled: Boolean = false,
+    val autoGainControlEnabled: Boolean = false
+)
+
+@Immutable
+data class MediaExifDetails(
+    val fileName: String,
+    val mimeType: String,
+    val resolutionText: String,
+    val megapixelsText: String,
+    val fileSizeText: String,
+    val dateTimeText: String,
+    val cameraMakeModel: String,
+    val focalLengthText: String,
+    val apertureText: String,
+    val shutterSpeedText: String,
+    val isoText: String,
+    val whiteBalanceText: String,
+    val flashText: String,
+    val softwarePipeline: String,
+    val description: String,
+    val colorProfileNote: String,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val durationText: String? = null,
+    val videoBitrateText: String? = null
+) {
+    val hasGps: Boolean get() = latitude != null && longitude != null
+}
+
 @Immutable
 data class VectorscopeData(
     val bins: Int = 32,
@@ -346,7 +388,8 @@ data class GpuPreviewConfig(
     val falseColorEnabled: Boolean = false,
     val customLutStrength: Float = 1.0f,
     val scopeMode: CinemaScopeMode = CinemaScopeMode.RGB_HISTOGRAM,
-    val anamorphicFactor: Float = 1.0f
+    val anamorphicFactor: Float = 1.0f,
+    val dualCamLayout: DualCamLayout = DualCamLayout.OFF
 )
 
 @Immutable
@@ -451,6 +494,7 @@ data class HardwareCapabilities(
     val supportsFocusDistanceControl: Boolean = false,
     val supportsHardwareLowLightBoost: Boolean = false,
     val supportsUltraHdrGainmap: Boolean = false,
+    val supportsDualCameraPip: Boolean = false,
     val minFocusDistanceDiopters: Float = 0f,
     val isoRangeMin: Int = 50,
     val isoRangeMax: Int = 3200,
@@ -538,6 +582,11 @@ data class CameraUiState(
     val longExposureStyle: LongExposureStyle = LongExposureStyle.SILKY_WATER,
     val longExposureFrames: LongExposureFrames = LongExposureFrames.MED_20,
     val isCapturingLongExposure: Boolean = false,
+    // Part 16: Pro Audio Gain/NR, Dual-Camera PiP & Optional GPS Geo-Tagging
+    val audioConfig: AudioCaptureConfig = AudioCaptureConfig(),
+    val dualCamLayout: DualCamLayout = DualCamLayout.OFF,
+    val isDualCamStreamActive: Boolean = false,
+    val gpsGeoTagEnabled: Boolean = false,
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),
@@ -577,7 +626,8 @@ data class CameraUiState(
             falseColorEnabled = falseColorEnabled,
             customLutStrength = customLutStrength,
             scopeMode = scopeMode,
-            anamorphicFactor = anamorphicMode.squeezeFactor
+            anamorphicFactor = anamorphicMode.squeezeFactor,
+            dualCamLayout = if (isDualCamStreamActive) dualCamLayout else DualCamLayout.OFF
         )
     }
 }

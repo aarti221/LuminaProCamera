@@ -73,6 +73,11 @@ class CameraPreferencesManager(context: Context) {
             putString("scopeMode", state.scopeMode.name)
             putString("anamorphicMode", state.anamorphicMode.name)
             putString("cinemaShutterAngle", state.cinemaShutterAngle.name)
+            putInt("audioGainDb", state.audioConfig.gainDb)
+            putBoolean("audioNr", state.audioConfig.noiseSuppressorEnabled)
+            putBoolean("audioWind", state.audioConfig.windHighPassEnabled)
+            putBoolean("audioAgc", state.audioConfig.autoGainControlEnabled)
+            putBoolean("gpsGeoTag", state.gpsGeoTagEnabled)
             apply()
         }
     }
@@ -104,6 +109,7 @@ class CameraPreferencesManager(context: Context) {
             hudStyle = hudStyle,
             refreshRateMode = refreshRateMode,
             showGrid = prefs.getBoolean("showGrid", base.showGrid),
+            showHistogram = prefs.getBoolean("showHistogram", base.showHistogram),
             volumeButtonShutterEnabled = prefs.getBoolean("volumeButtonShutter", base.volumeButtonShutterEnabled),
             useMaxSensorArea = prefs.getBoolean("useMaxSensorArea", base.useMaxSensorArea),
             hdrBracketingEnabled = prefs.getBoolean("hdrBracketing", base.hdrBracketingEnabled),
@@ -129,6 +135,13 @@ class CameraPreferencesManager(context: Context) {
             showHistogram = (scopeMode != CinemaScopeMode.OFF),
             anamorphicMode = anamorphicMode,
             cinemaShutterAngle = cinemaAngle,
+            audioConfig = AudioCaptureConfig(
+                gainDb = prefs.getInt("audioGainDb", 0).coerceIn(-6, 12),
+                noiseSuppressorEnabled = prefs.getBoolean("audioNr", true),
+                windHighPassEnabled = prefs.getBoolean("audioWind", false),
+                autoGainControlEnabled = prefs.getBoolean("audioAgc", false)
+            ),
+            gpsGeoTagEnabled = prefs.getBoolean("gpsGeoTag", false),
             customLutStrength = prefs.getFloat("customLutStrength", 1.0f).coerceIn(0f, 1f)
         )
     }

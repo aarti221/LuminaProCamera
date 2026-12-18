@@ -1,15 +1,13 @@
-# Lumina Pro Camera v16 (Parts 1–15 — Cinema Focus Rack A↔B Pull, Computational Long-Exposure ND & Light Trails + Best-Shot Burst Picker)
+# Lumina Pro Camera v17 (Parts 1–16 — Pro Audio Gain & Hardware Noise Suppressor, Dual-Camera Picture-in-Picture Vlogging & EXIF/GPS Metadata Inspector)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 15 (`v16`)
-- **Live Cinema Focus Rack `A ↔ B` Follow-Focus Pull (`ProCamera2Controller.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
-  - Inside `CINEMATIC` mode, save two physical lens focus points (**`SET A`** and **`SET B`**), pick rack duration (**`1.5s` / `2.5s` / `4.0s`**), and tap **`A → B`** or **`B → A`** to perform a smooth cubic ease-in-out (`60Hz`) hardware `LENS_FOCUS_DISTANCE` focus pull—even live while recording 4K video!
-- **Computational Long-Exposure ND Simulator & Light Trails (`CaptureMode.LONG_EXPOSURE`, `native_image_engine.cpp`, `NativeImageEngine.kt`):**
-  - New **`LONG EXP`** capture mode powered by 4 new C++17 NDK streaming stacking functions (`22` total JNI C++ methods):
-    - **`Silky Water ND`:** Aligns & temporally averages 12 / 20 / 32 frames so moving waterfalls, clouds, and crowds blur silky smooth while static rocks/buildings stay sharp.
-    - **`Light Trails`:** Blends temporal-denoised dark scenes with peak-luminance chromatic trails so car headlights, taillights, and sparklers draw vivid glowing ribbons.
-  - Supports **Tap Shutter to Finish Early** at any time during capture.
-- **Best-Shot Burst Picker & Stack Manager (`AdaptiveGalleryScreen.kt`, `MediaExportManager.kt`):**
-  - Automatically groups rapid-fire burst photos into stacked **`BURST (N)`** tiles in the Adaptive Gallery.
-  - Tapping a burst stack launches the **Best-Shot Burst Picker**, scoring every frame via C++17 Laplacian sharpness & exposure analysis to crown the **`★ AI BEST`** shot, scrub through all frames, jump into Studio Edit, or one-tap **Keep Selected & Clean Up Extras** via scoped Android MediaStore batch deletion (`MediaStore.createDeleteRequest`).
+## What's New in Part 16 (`v17`)
+- **Pro Audio Gain, Hardware Noise Suppressor & 120Hz Wind Filter (`AudioMeterAndMicManager.kt`, `ProCamera2Controller.kt`, `CameraScreen.kt`):**
+  - Directly inside `CINEMATIC` mode, cycle **Mic Input Gain (`-6dB` / `0dB` / `+6dB` / `+12dB`)**, toggle hardware **`NR ON` / `RAW AUD`** (`android.media.audiofx.NoiseSuppressor` + `CAMCORDER` vs `UNPROCESSED` audio routing), and engage **`WIND`** (1st-order `120Hz` high-pass rumble cutoff + `VOICE_RECOGNITION` recording pipeline).
+- **Hardware Dual-Camera Picture-in-Picture & Split-Screen Vlogging (`ProCamera2Controller.kt`, `ProGpuViewfinderView.kt`, `CameraScreen.kt`):**
+  - Uses Android 11+ `CameraManager.concurrentCameraIds` to open Front + Back cameras simultaneously into a dual-sampler OpenGL ES 3.0 shader (`uCameraTex` + `uPipTex`).
+  - Toggle **`DUAL PiP`** in the Top Tools Drawer to cycle **Top-Right Rounded PiP → Bottom-Right Rounded PiP → 50/50 Split-Screen → `OFF`**, and capture composited Dual-Cam photos directly to `DCIM/LuminaPro/LUMINA_DUALCAM_...jpg`.
+- **On-Device EXIF Metadata Inspector & Optional GPS Geo-Tagging (`MediaExportManager.kt`, `AdaptiveGalleryScreen.kt`, `AndroidManifest.xml`):**
+  - Toggle optional **`GPS TAG`** in Camera Tools (requests runtime location permission only when toggled) to write genuine latitude/longitude EXIF coordinates via `ExifInterface.setLatLong()`.
+  - Tap the **`ⓘ`** Info icon in Photo Color Studio or Video LUT Studio to inspect full exposure telemetry, lens focal length, Ultra HDR / codec status, computational pipeline notes, and unredacted GPS coordinates (`MediaStore.setRequireOriginal`) with a one-tap **Open Capture Location in Maps** launcher.

@@ -8,7 +8,13 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.IntentSender
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.util.Size
 import androidx.lifecycle.AndroidViewModel
@@ -77,6 +83,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var stopLongExposureEarly: Boolean = false
     private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
+    private var pipSurfaceTexture: SurfaceTexture? = null
+    var onRequestPipSnapshot: (((Bitmap?) -> Unit) -> Unit)? = null
     private var onPreviewGeometryReady: ((Size, Int) -> Unit)? = null
 
     private var evSwipeFloatAccumulator: Float = 0f
@@ -91,6 +99,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         refreshGallery()
         refreshCustomLuts(restoreSavedSelection = true)
         refreshMicrophones()
+        audioMeterManager.updateAudioConfig(_uiState.value.audioConfig)
         cameraController.onLiveTelemetry = { telemetry ->
             _uiState.update { s ->
                 val fe = s.focusExposure
@@ -157,10 +166,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun onPipSurfaceTextureAvailable(st: SurfaceTexture) {
+        pipSurfaceTexture = st
+    }
+
     fun onSurfaceDestroyed() {
         cameraController.closeCamera()
         cameraController.stopBackgroundThread()
         activeSurfaceTexture = null
+        pipSurfaceTexture = null
+        _uiState.update { it.copy(isDualCamStreamActive = false) }
     }
 
     fun setMode(mode: CaptureMode) {
@@ -1107,7 +1122,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     bitmap = finalBmp,
                     format = state.outputFormat,
                     prefix = prefix,
-                    exifDescription = "${style.label} ($merged aligned frames)"
+                    exifDescription = "${style.label} ($merged aligned frames)",
+                    gpsLocation = resolveCurrentGpsLocationIfEnabled()
                 )
                 if (finalBmp !== outBmp) finalBmp.recycle()
                 outBmp.recycle()
@@ -1165,6 +1181,103 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     onComplete(deleted)
                 }
             }
+        }
+    }
+
+    // =========================================================================
+    // PART 16: PRO AUDIO GAIN/NR + DUAL-CAMERA PIP VLOGGING + GPS GEO-TAGGING
+    // =========================================================================
+    fun cycleAudioGainDb() {
+        val steps = listOf(-6, 0, 6, 12)
+        val cur = _uiState.value.audioConfig.gainDb
+        val next = steps[(steps.indexOf(cur).coerceAtLeast(0) + 1) % steps.size]
+        val updated = _uiState.value.audioConfig.copy(gainDb = next)
+        _uiState.update { it.copy(audioConfig = updated) }
+        audioMeterManager.updateAudioConfig(updated)
+        persistSettingsNow()
+        showToast("Mic Gain: ${if (next >= 0) "+$next" else "$next"} dB")
+    }
+
+    fun toggleAudioNoiseSuppressor() {
+        val next = !_uiState.value.audioConfig.noiseSuppressorEnabled
+        val updated = _uiState.value.audioConfig.copy(noiseSuppressorEnabled = next)
+        _uiState.update { it.copy(audioConfig = updated) }
+        audioMeterManager.updateAudioConfig(updated)
+        persistSettingsNow()
+        showToast(if (next) "Hardware Noise Suppressor ON" else "Raw Unprocessed Audio (NR OFF)")
+    }
+
+    fun toggleAudioWindFilter() {
+        val next = !_uiState.value.audioConfig.windHighPassEnabled
+        val updated = _uiState.value.audioConfig.copy(windHighPassEnabled = next)
+        _uiState.update { it.copy(audioConfig = updated) }
+        audioMeterManager.updateAudioConfig(updated)
+        persistSettingsNow()
+        showToast(if (next) "Wind High-Pass Filter (120Hz) ON" else "Wind Filter OFF")
+    }
+
+    fun cycleDualCamLayout() {
+        val entries = DualCamLayout.entries
+        val next = entries[(_uiState.value.dualCamLayout.ordinal + 1) % entries.size]
+        if (next == DualCamLayout.OFF) {
+            cameraController.closeSecondaryPipCamera()
+            _uiState.update { it.copy(dualCamLayout = DualCamLayout.OFF, isDualCamStreamActive = false) }
+            showToast("Dual-Camera PiP OFF")
+            return
+        }
+
+        _uiState.update { it.copy(dualCamLayout = next) }
+        if (_uiState.value.isDualCamStreamActive) {
+            showToast("Dual-Cam Layout: ${next.label}")
+            return
+        }
+
+        val st = pipSurfaceTexture
+        if (st == null) {
+            showToast("Dual-Cam GPU surface initializing...")
+            return
+        }
+        cameraController.openSecondaryPipCamera(
+            pipSurfaceTexture = st,
+            onReady = {
+                _uiState.update { it.copy(isDualCamStreamActive = true) }
+                showToast("Dual-Cam Active: ${next.label}")
+            },
+            onError = { err ->
+                _uiState.update { it.copy(dualCamLayout = DualCamLayout.OFF, isDualCamStreamActive = false) }
+                showToast(err)
+            }
+        )
+    }
+
+    fun toggleGpsGeoTagging(hasLocationPermission: Boolean) {
+        if (!hasLocationPermission) {
+            _uiState.update { it.copy(gpsGeoTagEnabled = false) }
+            persistSettingsNow()
+            showToast("Grant Location permission to embed GPS EXIF tags")
+            return
+        }
+        val next = !_uiState.value.gpsGeoTagEnabled
+        _uiState.update { it.copy(gpsGeoTagEnabled = next) }
+        persistSettingsNow()
+        showToast(if (next) "EXIF GPS Geo-Tagging ON" else "EXIF GPS Geo-Tagging OFF")
+    }
+
+    @SuppressLint("MissingPermission")
+    fun resolveCurrentGpsLocationIfEnabled(): Location? {
+        if (!_uiState.value.gpsGeoTagEnabled) return null
+        val ctx = getApplication<Application>()
+        val fine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return null
+        return try {
+            val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+            providers.mapNotNull { p ->
+                try { lm.getLastKnownLocation(p) } catch (_: Exception) { null }
+            }.maxByOrNull { it.time }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -1759,6 +1872,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
+                val gpsLoc = resolveCurrentGpsLocationIfEnabled()
+                if (state.isDualCamStreamActive && state.dualCamLayout != DualCamLayout.OFF && onRequestPipSnapshot != null) {
+                    val snapDef = kotlinx.coroutines.CompletableDeferred<Bitmap?>()
+                    withContext(Dispatchers.Main) {
+                        onRequestPipSnapshot?.invoke { bmp -> snapDef.complete(bmp) }
+                    }
+                    val pipBmp = kotlinx.coroutines.withTimeoutOrNull(2500L) { snapDef.await() }
+                    if (pipBmp != null) {
+                        val uri = mediaExport.saveBitmap(
+                            bitmap = pipBmp,
+                            format = state.outputFormat,
+                            prefix = "LUMINA_DUALCAM",
+                            exifDescription = "Dual-Camera ${state.dualCamLayout.label} Capture",
+                            gpsLocation = gpsLoc
+                        )
+                        pipBmp.recycle()
+                        finishCapture(uri, "Saved Dual-Cam ${state.dualCamLayout.label} Photo!")
+                        return@launch
+                    }
+                }
+
                 val frames = cameraController.captureFrameBurst(
                     frameCount = 1,
                     disableIspSharpening = false,
@@ -1773,7 +1907,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                     val graded = applyColorProfile(base, state.colorProfile)
-                    val uri = mediaExport.saveBitmap(graded, state.outputFormat, "LUMINA_PHOTO")
+                    val uri = mediaExport.saveBitmap(
+                        bitmap = graded,
+                        format = state.outputFormat,
+                        prefix = "LUMINA_PHOTO",
+                        exifDescription = "Lumina Pro ${state.colorProfile.label}",
+                        gpsLocation = gpsLoc
+                    )
                     if (graded !== base) graded.recycle()
                     base.recycle()
                     finishCapture(uri, "Saved ${state.outputFormat.label}")
@@ -2086,7 +2226,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     prefix = "LUMINA_HDR_${mergedCount}F_${outMp.roundToInt()}MP",
                     exifDescription = exifDesc,
                     embedUltraHdrGainmap = useUltraHdr,
-                    maxHdrBoostRatio = 4.0f
+                    maxHdrBoostRatio = 4.0f,
+                    gpsLocation = resolveCurrentGpsLocationIfEnabled()
                 )
 
                 if (finalBitmap !== outBitmap) finalBitmap.recycle()
@@ -2300,7 +2441,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     prefix = "LUMINA_NIGHT_${mergedCount}F",
                     exifDescription = exifDesc,
                     embedUltraHdrGainmap = useUltraHdr,
-                    maxHdrBoostRatio = 3.5f
+                    maxHdrBoostRatio = 3.5f,
+                    gpsLocation = resolveCurrentGpsLocationIfEnabled()
                 )
 
                 if (finalBitmap !== outBitmap) finalBitmap.recycle()
@@ -2458,7 +2600,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     bitmap = graded,
                     format = state.outputFormat,
                     prefix = "LUMINA_PORTRAIT_8F",
-                    exifDescription = exifDesc
+                    exifDescription = exifDesc,
+                    gpsLocation = resolveCurrentGpsLocationIfEnabled()
                 )
 
                 // Save companion Clean Sharp + Lossless Depth/HairAlpha maps for Gallery Post-Capture Refocus!
@@ -2504,6 +2647,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 resolution = state.videoResolution,
                 targetFps = state.videoFps,
                 preferredAudioDevice = prefMicDevice,
+                audioConfig = state.audioConfig,
                 onError = { showToast(it) }
             )
             if (started) {

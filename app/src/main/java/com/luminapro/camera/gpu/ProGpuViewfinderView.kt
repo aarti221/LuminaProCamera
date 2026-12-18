@@ -15,6 +15,7 @@ import com.luminapro.camera.model.GpuPreviewConfig
 import com.luminapro.camera.model.HistogramData
 import com.luminapro.camera.model.DslrAfGrid
 import com.luminapro.camera.model.CinemaScopeMode
+import com.luminapro.camera.model.DualCamLayout
 import com.luminapro.camera.model.PeakingColor
 import com.luminapro.camera.model.VectorscopeData
 import com.luminapro.camera.model.WaveformData
@@ -59,6 +60,11 @@ class ProGpuViewfinderView(context: Context) : GLSurfaceView(context) {
 
     fun setCameraStreamFpsHint(fps: Float) {
         AdaptiveRefreshRateManager.setCameraSurfaceFrameRateHint(holder?.surface, fps)
+    }
+
+    fun capturePipFrameForComposite(onBitmapReady: (Bitmap?) -> Unit) {
+        renderer.requestPipBitmapGrab(onBitmapReady)
+        requestRender()
     }
 
     fun releaseRenderer() {
@@ -112,6 +118,9 @@ uniform int uHasCustomLut;
 uniform float uCustomLutSize;
 uniform float uCustomLutStrength;
 uniform int uFalseColor;
+uniform samplerExternalOES uPipTex;
+uniform mat4 uPipStMatrix;
+uniform int uDualCamLayout;
 
 in vec2 vTexCoord;
 in vec2 vScreenUv;
@@ -248,6 +257,39 @@ void main() {
         }
     }
 
+    // 5. Part 16: Real Hardware Dual-Camera Picture-in-Picture / Split-Screen 50/50 Overlay
+    if (uDualCamLayout == 3) {
+        // Split-Screen 50/50 (Top = Main Camera, Bottom = Secondary Concurrent Camera)
+        if (vScreenUv.y < 0.5) {
+            vec2 splitUv = vec2(vScreenUv.x, vScreenUv.y * 2.0);
+            vec2 pipTc = (uPipStMatrix * vec4(splitUv, 0.0, 1.0)).xy;
+            color = texture(uPipTex, pipTc).rgb;
+        }
+        if (abs(vScreenUv.y - 0.5) < 0.0025) {
+            color = vec3(1.0, 0.84, 0.04); // Crisp gold split divider
+        }
+    } else if (uDualCamLayout == 1 || uDualCamLayout == 2) {
+        // Rounded-Corner Floating PiP Window (1 = Top-Right, 2 = Bottom-Right)
+        vec2 pipSize = vec2(0.30, 0.25);
+        vec2 pipMin = (uDualCamLayout == 1) ? vec2(0.65, 0.60) : vec2(0.65, 0.28);
+        vec2 pipMax = pipMin + pipSize;
+        if (vScreenUv.x >= pipMin.x && vScreenUv.x <= pipMax.x &&
+            vScreenUv.y >= pipMin.y && vScreenUv.y <= pipMax.y) {
+            vec2 localUv = (vScreenUv - pipMin) / pipSize;
+            vec2 centered = abs(localUv - 0.5) - vec2(0.41, 0.41);
+            float cornerDist = length(max(centered, 0.0));
+            if (cornerDist <= 0.09) {
+                vec2 pipTc = (uPipStMatrix * vec4(localUv, 0.0, 1.0)).xy;
+                vec3 pipCol = texture(uPipTex, pipTc).rgb;
+                if (cornerDist > 0.075) {
+                    color = vec3(1.0, 0.84, 0.04); // Gold PiP optical bezel
+                } else {
+                    color = pipCol;
+                }
+            }
+        }
+    }
+
     fragColor = vec4(color, 1.0);
 }
 """
@@ -322,6 +364,7 @@ void main() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     var onSurfaceTextureReady: ((SurfaceTexture) -> Unit)? = null
+    var onPipSurfaceTextureReady: ((SurfaceTexture) -> Unit)? = null
     var onHistogramReady: ((HistogramData) -> Unit)? = null
     var onWaveformReady: ((WaveformData) -> Unit)? = null
     var onVectorscopeReady: ((VectorscopeData) -> Unit)? = null
@@ -344,6 +387,12 @@ void main() {
     private var oesTexId = 0
     private var surfaceTexture: SurfaceTexture? = null
     private var frameAvailable = false
+
+    private var pipOesTexId = 0
+    private var pipSurfaceTexture: SurfaceTexture? = null
+    private var pipFrameAvailable = false
+    @Volatile
+    private var pendingPipGrabCallback: ((Bitmap?) -> Unit)? = null
 
     // Tiny 160x120 offscreen FBO for zero-stall Live RGB Histogram + AI Vision readback
     private var fboId = 0
@@ -372,6 +421,9 @@ void main() {
     private var uCustomLutSizeLoc = -1
     private var uCustomLutStrengthLoc = -1
     private var uFalseColorLoc = -1
+    private var uPipTexLoc = -1
+    private var uPipStMatrixLoc = -1
+    private var uDualCamLayoutLoc = -1
 
     private var customLutTexId = 0
     private var uploadedLutId: String? = null
@@ -382,6 +434,7 @@ void main() {
     private var customLutDirty: Boolean = false
 
     private val stMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val pipStMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val mvpMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val fboMvpMatrix = FloatArray(16).apply {
         Matrix.setIdentityM(this, 0)
@@ -425,6 +478,10 @@ void main() {
         analysisEnabled = enabled
     }
 
+    fun requestPipBitmapGrab(callback: (Bitmap?) -> Unit) {
+        pendingPipGrabCallback = callback
+    }
+
     override fun onSurfaceCreated(gl: GL10?, eglConfig: EGLConfig?) {
         GLES30.glClearColor(0.027f, 0.031f, 0.043f, 1f)
         startTimeMs = System.currentTimeMillis()
@@ -456,6 +513,9 @@ void main() {
             uCustomLutSizeLoc = GLES30.glGetUniformLocation(program, "uCustomLutSize")
             uCustomLutStrengthLoc = GLES30.glGetUniformLocation(program, "uCustomLutStrength")
             uFalseColorLoc = GLES30.glGetUniformLocation(program, "uFalseColor")
+            uPipTexLoc = GLES30.glGetUniformLocation(program, "uPipTex")
+            uPipStMatrixLoc = GLES30.glGetUniformLocation(program, "uPipStMatrix")
+            uDualCamLayoutLoc = GLES30.glGetUniformLocation(program, "uDualCamLayout")
         }
 
         val texIds = IntArray(1)
@@ -468,6 +528,23 @@ void main() {
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
         setupReadbackFbo()
+
+        val pipTexIds = IntArray(1)
+        GLES30.glGenTextures(1, pipTexIds, 0)
+        pipOesTexId = pipTexIds[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, pipOesTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        val pipSt = SurfaceTexture(pipOesTexId)
+        pipSt.setOnFrameAvailableListener {
+            synchronized(this) { pipFrameAvailable = true }
+            glView.requestRender()
+        }
+        pipSurfaceTexture = pipSt
+        mainHandler.post { onPipSurfaceTextureReady?.invoke(pipSt) }
 
         val st = SurfaceTexture(oesTexId)
         st.setOnFrameAvailableListener {
@@ -500,6 +577,18 @@ void main() {
                 return
             }
         }
+        val shouldLatchPip = synchronized(this) {
+            val pAvail = pipFrameAvailable
+            pipFrameAvailable = false
+            pAvail
+        }
+        if (shouldLatchPip) {
+            try {
+                pipSurfaceTexture?.updateTexImage()
+                pipSurfaceTexture?.getTransformMatrix(pipStMatrix)
+            } catch (_: Exception) {
+            }
+        }
 
         if (program == 0) return
         if (customLutDirty) {
@@ -528,8 +617,16 @@ void main() {
             texelH = 1f / viewHeight.toFloat(),
             nightBoost = cfg.nightPreviewBoost,
             falseColor = if (cfg.falseColorEnabled) 1 else 0,
-            customLutStrength = cfg.customLutStrength
+            customLutStrength = cfg.customLutStrength,
+            dualCamLayoutCode = cfg.dualCamLayout.shaderCode
         )
+
+        val pipGrabCb = pendingPipGrabCallback
+        if (pipGrabCb != null) {
+            pendingPipGrabCallback = null
+            val grabbed = grabPipScreenSnapshot()
+            mainHandler.post { pipGrabCb(grabbed) }
+        }
 
         // 2. Throttled (~5 Hz) Zero-Stall 160x120 Offscreen FBO Readback -> Live RGB Histogram + AI Frame
         val now = System.currentTimeMillis()
@@ -784,7 +881,8 @@ void main() {
         texelH: Float,
         nightBoost: Float = 0f,
         falseColor: Int = 0,
-        customLutStrength: Float = 1.0f
+        customLutStrength: Float = 1.0f,
+        dualCamLayoutCode: Int = 0
     ) {
         GLES30.glUseProgram(program)
 
@@ -813,6 +911,14 @@ void main() {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, customLutTexId)
             GLES30.glUniform1i(uCustomLutTexLoc, 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        }
+        if (uDualCamLayoutLoc >= 0) GLES30.glUniform1i(uDualCamLayoutLoc, dualCamLayoutCode)
+        if (dualCamLayoutCode > 0 && pipOesTexId != 0 && uPipTexLoc >= 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, pipOesTexId)
+            GLES30.glUniform1i(uPipTexLoc, 2)
+            if (uPipStMatrixLoc >= 0) GLES30.glUniformMatrix4fv(uPipStMatrixLoc, 1, false, pipStMatrix, 0)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         }
 
@@ -973,7 +1079,35 @@ void main() {
         uploadedLutSize = lut.size
     }
 
+    private fun grabPipScreenSnapshot(): Bitmap? {
+        return try {
+            val w = viewWidth.coerceAtLeast(1)
+            val h = viewHeight.coerceAtLeast(1)
+            val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+            buf.rewind()
+            val raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            raw.copyPixelsFromBuffer(buf)
+            val flip = android.graphics.Matrix().apply { postScale(1f, -1f) }
+            val upright = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, flip, true)
+            if (upright !== raw) raw.recycle()
+            upright
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun releaseResources() {
+        try {
+            pipSurfaceTexture?.setOnFrameAvailableListener(null)
+            pipSurfaceTexture?.release()
+            pipSurfaceTexture = null
+        } catch (_: Exception) {
+        }
+        if (pipOesTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(pipOesTexId), 0)
+            pipOesTexId = 0
+        }
         try {
             surfaceTexture?.setOnFrameAvailableListener(null)
             surfaceTexture?.release()

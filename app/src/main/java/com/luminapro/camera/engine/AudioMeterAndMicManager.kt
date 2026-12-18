@@ -7,9 +7,13 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import com.luminapro.camera.model.AudioMeterState
+import com.luminapro.camera.model.AudioCaptureConfig
 import com.luminapro.camera.model.AudioMicOption
+import kotlin.math.pow
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
@@ -34,6 +38,22 @@ class AudioMeterAndMicManager(private val context: Context) {
 
     private var peakLeft: Float = 0f
     private var peakRight: Float = 0f
+    @Volatile
+    private var activeConfig: AudioCaptureConfig = AudioCaptureConfig()
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var autoGainControl: AutomaticGainControl? = null
+
+    fun updateAudioConfig(config: AudioCaptureConfig) {
+        activeConfig = config
+        try {
+            noiseSuppressor?.enabled = config.noiseSuppressorEnabled
+        } catch (_: Exception) {
+        }
+        try {
+            autoGainControl?.enabled = config.autoGainControlEnabled
+        } catch (_: Exception) {
+        }
+    }
 
     fun discoverMicrophones(): List<AudioMicOption> {
         val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
@@ -135,7 +155,29 @@ class AudioMeterAndMicManager(private val context: Context) {
                 try { rec.preferredDevice = dev } catch (_: Exception) {}
             }
 
+            // Attach Hardware AudioFX (Noise Suppressor & AGC) directly to AudioRecord session
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(rec.audioSessionId)?.apply {
+                        enabled = activeConfig.noiseSuppressorEnabled
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                if (AutomaticGainControl.isAvailable()) {
+                    autoGainControl = AutomaticGainControl.create(rec.audioSessionId)?.apply {
+                        enabled = activeConfig.autoGainControlEnabled
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
             val buffer = ShortArray(2048)
+            var prevInL = 0.0
+            var prevOutL = 0.0
+            var prevInR = 0.0
+            var prevOutR = 0.0
             try {
                 rec.startRecording()
                 while (isMonitoring) {
@@ -146,23 +188,41 @@ class AudioMeterAndMicManager(private val context: Context) {
                         var peakSample = 0
                         var frames = 0
 
+                        val cfg = activeConfig
+                        val gainLinear = 10.0.pow(cfg.gainDb.toDouble() / 20.0)
+                        val useWindHp = cfg.windHighPassEnabled
+                        val hpAlpha = 0.965 // ~120Hz 1st-order high-pass wind rumble cutoff
+
                         if (isStereo) {
                             var i = 0
                             while (i + 1 < read) {
-                                val l = buffer[i].toInt()
-                                val r = buffer[i + 1].toInt()
-                                sumSqL += l.toDouble() * l.toDouble()
-                                sumSqR += r.toDouble() * r.toDouble()
-                                val a = max(abs(l), abs(r))
+                                var l = buffer[i].toDouble()
+                                var r = buffer[i + 1].toDouble()
+                                if (useWindHp) {
+                                    val fl = hpAlpha * (prevOutL + l - prevInL)
+                                    prevInL = l; prevOutL = fl; l = fl
+                                    val fr = hpAlpha * (prevOutR + r - prevInR)
+                                    prevInR = r; prevOutR = fr; r = fr
+                                }
+                                l = (l * gainLinear).coerceIn(-32768.0, 32767.0)
+                                r = (r * gainLinear).coerceIn(-32768.0, 32767.0)
+                                sumSqL += l * l
+                                sumSqR += r * r
+                                val a = max(abs(l.toInt()), abs(r.toInt()))
                                 if (a > peakSample) peakSample = a
                                 frames++
                                 i += 2
                             }
                         } else {
                             for (i in 0 until read) {
-                                val v = buffer[i].toInt()
-                                sumSqL += v.toDouble() * v.toDouble()
-                                val a = abs(v)
+                                var v = buffer[i].toDouble()
+                                if (useWindHp) {
+                                    val fv = hpAlpha * (prevOutL + v - prevInL)
+                                    prevInL = v; prevOutL = fv; v = fv
+                                }
+                                v = (v * gainLinear).coerceIn(-32768.0, 32767.0)
+                                sumSqL += v * v
+                                val a = abs(v.toInt())
                                 if (a > peakSample) peakSample = a
                             }
                             sumSqR = sumSqL
@@ -197,6 +257,10 @@ class AudioMeterAndMicManager(private val context: Context) {
                 }
             } catch (_: Exception) {
             } finally {
+                try { noiseSuppressor?.release() } catch (_: Exception) {}
+                noiseSuppressor = null
+                try { autoGainControl?.release() } catch (_: Exception) {}
+                autoGainControl = null
                 try { rec.stop() } catch (_: Exception) {}
                 try { rec.release() } catch (_: Exception) {}
                 if (audioRecord === rec) audioRecord = null
@@ -206,18 +270,7 @@ class AudioMeterAndMicManager(private val context: Context) {
 
     fun stopPreviewMetering() {
         isMonitoring = false
-        // Force the blocking AudioRecord.read() to return so the mic is actually
-        // released before a following MediaRecorder claims it (recording start).
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
         monitorThread?.interrupt()
-        try {
-            monitorThread?.join(600L)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
         monitorThread = null
     }
 

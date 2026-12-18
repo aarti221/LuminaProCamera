@@ -1,6 +1,8 @@
 package com.luminapro.camera.ui
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.os.Build
@@ -720,6 +722,7 @@ fun VideoGradingPlayerScreen(
     }
     var isExporting by remember(item.uri) { mutableStateOf(false) }
     var exportProgress by remember(item.uri) { mutableFloatStateOf(0f) }
+    var showExifSheet by remember(item.uri) { mutableStateOf(false) }
 
     // Sync exact duration once MediaPlayer prepares
     LaunchedEffect(playback.isPrepared, playback.durationMs) {
@@ -753,11 +756,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -861,6 +860,12 @@ fun VideoGradingPlayerScreen(
                     }
                 },
                 actions = {
+                    IconButton(
+                        enabled = !isExporting,
+                        onClick = { showExifSheet = true }
+                    ) {
+                        Icon(Icons.Rounded.Info, contentDescription = "EXIF & Metadata", tint = CyanPeak)
+                    }
                     IconButton(
                         enabled = !isExporting,
                         onClick = onReturnHome
@@ -1294,6 +1299,14 @@ fun VideoGradingPlayerScreen(
                 gradingPane(Modifier.weight(1f).fillMaxWidth())
             }
         }
+
+        if (showExifSheet) {
+            ExifMetadataInspectorDialog(
+                item = item,
+                viewModel = viewModel,
+                onDismiss = { showExifSheet = false }
+            )
+        }
     }
 }
 
@@ -1335,6 +1348,7 @@ fun ColorGradingEditorScreen(
     var showOriginal by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
     var editorBorderStyle by remember(item.uri) { mutableStateOf(FilmBorderStyle.OFF) }
+    var showExifSheet by remember(item.uri) { mutableStateOf(false) }
 
     // Part 8: Dual-Tab Studio Switcher (Color Grade vs Gallery Portrait Studio)
     var activeTab by remember(item.uri) { mutableStateOf(GalleryEditorTab.COLOR) }
@@ -1578,6 +1592,9 @@ fun ColorGradingEditorScreen(
                     )
                 },
                 actions = {
+                    IconButton(onClick = { showExifSheet = true }) {
+                        Icon(Icons.Rounded.Info, contentDescription = "EXIF & GPS Info", tint = CyanPeak)
+                    }
                     IconButton(onClick = onReturnHome) {
                         Icon(Icons.Rounded.PhotoCamera, contentDescription = "Camera Home", tint = Color.White.copy(alpha = 0.85f))
                     }
@@ -2466,6 +2483,162 @@ fun ColorGradingEditorScreen(
                 inspectorPanel(Modifier.weight(1f).fillMaxWidth())
             }
         }
+
+        if (showExifSheet) {
+            ExifMetadataInspectorDialog(
+                item = item,
+                viewModel = viewModel,
+                onDismiss = { showExifSheet = false }
+            )
+        }
+    }
+}
+
+// =============================================================================
+// PART 16: ON-DEVICE EXIF METADATA & INTERACTIVE GPS MAP INSPECTOR
+// =============================================================================
+@Composable
+private fun ExifMetadataInspectorDialog(
+    item: GalleryMediaItem,
+    viewModel: CameraViewModel,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var details by remember(item.uri) { mutableStateOf<MediaExifDetails?>(null) }
+
+    LaunchedEffect(item.uri) {
+        details = withContext(Dispatchers.IO) {
+            viewModel.mediaExport.readMediaExifDetails(item)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF10131C),
+        titleContentColor = Color.White,
+        textContentColor = Color.White,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.Info, contentDescription = null, tint = CyanPeak)
+                Column {
+                    Text("EXIF & Media Inspector", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(item.displayName, fontSize = 10.sp, color = Color.White.copy(alpha = 0.6f), maxLines = 1)
+                }
+            }
+        },
+        text = {
+            val d = details
+            if (d == null) {
+                Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = AppleGold)
+                }
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Exposure Triangle Pill Summary
+                    if (!item.isVideo) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF181D2B))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            ExifBadgeCol("LENS", d.focalLengthText.substringBefore(" "))
+                            ExifBadgeCol("APERTURE", d.apertureText)
+                            ExifBadgeCol("SHUTTER", d.shutterSpeedText)
+                            ExifBadgeCol("ISO", d.isoText.removePrefix("ISO "))
+                        }
+                    }
+
+                    ExifKeyValueRow("Camera", d.cameraMakeModel)
+                    ExifKeyValueRow("Captured", d.dateTimeText)
+                    ExifKeyValueRow("Resolution", "${d.resolutionText} (${d.megapixelsText})")
+                    ExifKeyValueRow("File Size", "${d.fileSizeText} · ${d.mimeType}")
+                    if (d.durationText != null) ExifKeyValueRow("Duration", d.durationText)
+                    if (d.videoBitrateText != null) ExifKeyValueRow("Bitrate", d.videoBitrateText)
+                    ExifKeyValueRow("Color", d.colorProfileNote)
+                    if (!item.isVideo) {
+                        ExifKeyValueRow("White Bal", d.whiteBalanceText)
+                        ExifKeyValueRow("Flash", d.flashText)
+                    }
+                    ExifKeyValueRow("Engine", d.softwarePipeline)
+                    ExifKeyValueRow("Pipeline", d.description)
+
+                    if (d.hasGps && d.latitude != null && d.longitude != null) {
+                        val latStr = String.format("%.5f", d.latitude)
+                        val lonStr = String.format("%.5f", d.longitude)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MintOptimal.copy(alpha = 0.14f))
+                                .border(1.dp, MintOptimal.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("GPS LOCATION TAG", color = MintOptimal, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("$latStr, $lonStr", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Button(
+                                onClick = {
+                                    try {
+                                        val geoUri = Uri.parse("geo:$latStr,$lonStr?q=$latStr,$lonStr(${Uri.encode(item.displayName)})")
+                                        val mapIntent = Intent(Intent.ACTION_VIEW, geoUri)
+                                        context.startActivity(mapIntent)
+                                    } catch (_: Exception) {
+                                        viewModel.showToast("No Maps app found on device")
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MintOptimal, contentColor = Color.Black),
+                                modifier = Modifier.fillMaxWidth().height(36.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Rounded.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Open Capture Location in Maps", fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "No GPS location embedded (enable GPS TAG in Camera Tools to geo-tag future captures).",
+                            color = Color.White.copy(alpha = 0.55f),
+                            fontSize = 10.5.sp
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = AppleGold, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ExifBadgeCol(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, color = Color.White.copy(alpha = 0.5f), fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+        Text(value, color = AppleGold, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+    }
+}
+
+@Composable
+private fun ExifKeyValueRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(label, color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp, modifier = Modifier.width(82.dp))
+        Text(value, color = Color.White.copy(alpha = 0.92f), fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
     }
 }
 

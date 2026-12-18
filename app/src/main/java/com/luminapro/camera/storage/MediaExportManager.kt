@@ -22,7 +22,9 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.heifwriter.HeifWriter
 import com.luminapro.camera.model.ColorGradeParams
 import com.luminapro.camera.model.ColorProfile
+import android.location.Location
 import com.luminapro.camera.model.GalleryMediaItem
+import com.luminapro.camera.model.MediaExifDetails
 import com.luminapro.camera.model.OutputFormat
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import java.io.File
@@ -119,7 +121,8 @@ class MediaExportManager(private val context: Context) {
         prefix: String = "LUMINA",
         exifDescription: String? = null,
         embedUltraHdrGainmap: Boolean = false,
-        maxHdrBoostRatio: Float = 4.0f
+        maxHdrBoostRatio: Float = 4.0f,
+        gpsLocation: Location? = null
     ): Uri? {
         val hasGainmapAttached = if (embedUltraHdrGainmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             if (bitmap.hasGainmap()) true else attachUltraHdrGainmap(bitmap, maxHdrRatio = maxHdrBoostRatio)
@@ -129,12 +132,12 @@ class MediaExportManager(private val context: Context) {
 
         // Ultra HDR Gainmaps are natively encoded by Android 14+ Bitmap.compress(JPEG)
         if (hasGainmapAttached) {
-            return saveAsJpeg(bitmap, prefix, exifDescription = null, isUltraHdr = true)
+            return saveAsJpeg(bitmap, prefix, exifDescription = null, isUltraHdr = true, gpsLocation = null)
         }
 
         return when (format) {
-            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
-            OutputFormat.JPEG, OutputFormat.RAW_DNG, OutputFormat.RAW_PLUS_JPEG -> saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false)
+            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false, gpsLocation = gpsLocation)
+            OutputFormat.JPEG, OutputFormat.RAW_DNG, OutputFormat.RAW_PLUS_JPEG -> saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false, gpsLocation = gpsLocation)
         }
     }
 
@@ -142,7 +145,8 @@ class MediaExportManager(private val context: Context) {
         bitmap: Bitmap,
         prefix: String,
         exifDescription: String?,
-        isUltraHdr: Boolean
+        isUltraHdr: Boolean,
+        gpsLocation: Location? = null
     ): Uri? {
         val tag = if (isUltraHdr && !prefix.contains("UHDR")) "${prefix}_UHDR" else prefix
         val fileName = "${tag}_${timestamp()}.jpg"
@@ -152,11 +156,18 @@ class MediaExportManager(private val context: Context) {
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
             }
             // IMPORTANT: Skip ExifInterface rewrite on Ultra HDR JPEGs so Android's MPF/XMP Gainmap APP2 segments are NEVER stripped!
-            if (!isUltraHdr && exifDescription != null) {
+            if (!isUltraHdr) {
                 try {
                     val exif = ExifInterface(tempFile.absolutePath)
-                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumina Pro Camera v6")
-                    exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, exifDescription)
+                    exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER ?: "Android")
+                    exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL ?: "Lumina Pro")
+                    exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumina Pro Camera v17")
+                    if (exifDescription != null) {
+                        exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, exifDescription)
+                    }
+                    if (gpsLocation != null) {
+                        exif.setLatLong(gpsLocation.latitude, gpsLocation.longitude)
+                    }
                     exif.saveAttributes()
                 } catch (_: Exception) {
                 }
@@ -592,5 +603,181 @@ class MediaExportManager(private val context: Context) {
             }
         }
         return deleted to null
+    }
+
+    /**
+     * Part 16: Reads full EXIF & MediaStore metadata (including unredacted GPS via MediaStore.setRequireOriginal)
+     * for any photo or video opened in the Gallery Studio Inspector!
+     */
+    fun readMediaExifDetails(item: GalleryMediaItem): MediaExifDetails {
+        var fileSizeBytes = 0L
+        try {
+            context.contentResolver.query(
+                item.uri,
+                arrayOf(android.provider.OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) fileSizeBytes = c.getLong(0)
+            }
+        } catch (_: Exception) {
+        }
+        val sizeStr = when {
+            fileSizeBytes >= 1_048_576L -> String.format(Locale.US, "%.2f MB", fileSizeBytes / 1_048_576.0)
+            fileSizeBytes >= 1024L -> String.format(Locale.US, "%.0f KB", fileSizeBytes / 1024.0)
+            else -> "--"
+        }
+        val dateStr = SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.US).format(Date(item.dateAddedSec * 1000L))
+        val mp = (item.width.toLong() * item.height.toLong()) / 1_000_000.0
+        val resStr = if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "Unknown"
+        val mpStr = if (mp > 0.05) String.format(Locale.US, "%.1f MP", mp) else "--"
+
+        if (item.isVideo) {
+            var durText: String? = null
+            var bitrateText: String? = null
+            var lat: Double? = null
+            var lon: Double? = null
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(context, item.uri)
+                val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: item.durationMs
+                val sec = (durMs / 1000L).coerceAtLeast(0L)
+                durText = String.format(Locale.US, "%d:%02d", sec / 60L, sec % 60L)
+                val br = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull()
+                if (br != null && br > 0L) {
+                    bitrateText = String.format(Locale.US, "%.1f Mbps", br / 1_000_000.0)
+                }
+                val locStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION)
+                if (!locStr.isNullOrBlank()) {
+                    val m = Regex("([+-][0-9.]+)([+-][0-9.]+)").find(locStr)
+                    lat = m?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                    lon = m?.groupValues?.getOrNull(2)?.toDoubleOrNull()
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { mmr.release() } catch (_: Exception) {}
+            }
+            return MediaExifDetails(
+                fileName = item.displayName,
+                mimeType = item.mimeType,
+                resolutionText = resStr,
+                megapixelsText = mpStr,
+                fileSizeText = sizeStr,
+                dateTimeText = dateStr,
+                cameraMakeModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                focalLengthText = "--",
+                apertureText = "--",
+                shutterSpeedText = "--",
+                isoText = "--",
+                whiteBalanceText = "Auto",
+                flashText = "Off",
+                softwarePipeline = "Lumina Pro Cinema Engine",
+                description = if (item.displayName.contains("GRADED")) "GPU LUT Graded MP4" else "Hardware Video Capture",
+                colorProfileNote = if (item.displayName.contains("HLG")) "10-Bit HLG10 HDR" else "Rec.709 / Log",
+                latitude = lat,
+                longitude = lon,
+                durationText = durText,
+                videoBitrateText = bitrateText
+            )
+        }
+
+        var makeModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        var focalTxt = "--"
+        var apTxt = "--"
+        var shutterTxt = "--"
+        var isoTxt = "--"
+        var wbTxt = "Auto"
+        var flashTxt = "Did not fire"
+        var swTxt = "Lumina Pro Camera"
+        var descTxt = "Standard Computational Capture"
+        var lat: Double? = null
+        var lon: Double? = null
+        var exifDate = dateStr
+
+        val readUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try { MediaStore.setRequireOriginal(item.uri) } catch (_: Exception) { item.uri }
+        } else item.uri
+
+        fun parseExifFromUri(targetUri: Uri): Boolean {
+            return try {
+                context.contentResolver.openInputStream(targetUri)?.use { stream ->
+                    val exif = ExifInterface(stream)
+                    val mk = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
+                    val md = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
+                    if (md.isNotEmpty()) makeModel = if (mk.isNotEmpty() && !md.startsWith(mk, ignoreCase = true)) "$mk $md" else md
+
+                    exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.takeIf { it.isNotBlank() }?.let { exifDate = it }
+                    val f35 = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0)
+                    val fRaw = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, 0.0)
+                    focalTxt = when {
+                        f35 > 0 -> "${f35}mm (35mm eq)"
+                        fRaw > 0.1 -> String.format(Locale.US, "%.1fmm", fRaw)
+                        else -> "--"
+                    }
+                    val fNum = exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, 0.0)
+                    if (fNum > 0.1) apTxt = String.format(Locale.US, "f/%.1f", fNum)
+
+                    val expSec = exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0)
+                    if (expSec > 0.0) {
+                        shutterTxt = if (expSec >= 0.5) String.format(Locale.US, "%.1fs", expSec)
+                        else "1/${(1.0 / expSec).toInt().coerceAtLeast(1)}s"
+                    }
+                    val iso = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)
+                        ?: exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)
+                    if (!iso.isNullOrBlank()) isoTxt = "ISO $iso"
+
+                    val wb = exif.getAttributeInt(ExifInterface.TAG_WHITE_BALANCE, -1)
+                    if (wb == ExifInterface.WHITE_BALANCE_MANUAL.toInt()) wbTxt = "Manual Kelvin"
+
+                    val fl = exif.getAttributeInt(ExifInterface.TAG_FLASH, 0)
+                    if ((fl and 1) == 1) flashTxt = "Fired"
+
+                    exif.getAttribute(ExifInterface.TAG_SOFTWARE)?.takeIf { it.isNotBlank() }?.let { swTxt = it }
+                    exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION)?.takeIf { it.isNotBlank() }?.let { descTxt = it }
+
+                    val latLong = exif.latLong
+                    if (latLong != null && latLong.size >= 2) {
+                        lat = latLong[0]
+                        lon = latLong[1]
+                    }
+                    true
+                } ?: false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        if (!parseExifFromUri(readUri) && readUri != item.uri) {
+            parseExifFromUri(item.uri)
+        }
+
+        val colorNote = when {
+            item.displayName.contains("UHDR") -> "Ultra HDR (ISO 21496-1 Gainmap)"
+            item.mimeType.contains("dng", ignoreCase = true) -> "12-Bit Linear RAW DNG"
+            item.mimeType.contains("heic", ignoreCase = true) -> "HEIF / Display P3"
+            else -> "sRGB / JPEG"
+        }
+
+        return MediaExifDetails(
+            fileName = item.displayName,
+            mimeType = item.mimeType,
+            resolutionText = resStr,
+            megapixelsText = mpStr,
+            fileSizeText = sizeStr,
+            dateTimeText = exifDate,
+            cameraMakeModel = makeModel,
+            focalLengthText = focalTxt,
+            apertureText = apTxt,
+            shutterSpeedText = shutterTxt,
+            isoText = isoTxt,
+            whiteBalanceText = wbTxt,
+            flashText = flashTxt,
+            softwarePipeline = swTxt,
+            description = descTxt,
+            colorProfileNote = colorNote,
+            latitude = lat,
+            longitude = lon
+        )
     }
 }
