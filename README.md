@@ -1,11 +1,7 @@
-# Lumina Pro Camera v20 (Part 18 — Motion Photos, Ultra HDR HEIC & RAW DNG Develop Studio)
+# Lumina Pro Camera v23 (Part 19 — Release & Settings Hardening)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 18 (`v20`)
-- **Motion Photo Capture (`MotionPhotoConfig`, `MediaExportManager.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
-  - Toggle **`MOTION`** in Camera Tools to capture a companion short motion clip alongside your photo.
-- **Ultra HDR HEIC Support (`MediaExportManager.kt`):**
-  - Preserves Android 14+ gainmap metadata on HDR HEIC captures with clean fallback encoding.
-- **On-Device RAW / DNG Develop Studio (`RawDevelopParams`, `AdaptiveGalleryScreen.kt`, `MediaExportManager.kt`):**
-  - Adjust RAW exposure EV, highlight recovery, shadow lift, denoise, and clarity directly in Photo Studio.
+## What's New in Part 19 (`v23`)
+- **Release & Settings Hardening (`ReleaseHardeningConfig`, `CameraPreferencesManager.kt`, `CameraViewModel.kt`, `Part20SettingsAndUpdateOverlay.kt`):**
+  - Persists **Thermal Guard** and **Clear Locks on Start** hardening options, and provides a one-tap **Reset Defaults** action in Settings.

@@ -100,6 +100,9 @@ class CameraPreferencesManager(context: Context) {
             putString("updateFeedUrl", state.updateFeedUrl)
             putInt("remindAfterMinutes", state.remindAfterMinutes)
             putLong("remindSnoozeUntilMs", state.remindSnoozeUntilMs)
+            putBoolean("rhThermalAuto", state.releaseHardening.thermalAutoThrottleEnabled)
+            putBoolean("rhResetLocks", state.releaseHardening.resetTransientLocksOnLaunch)
+            putBoolean("rhKeepAwake", state.releaseHardening.keepScreenAwakeDuringCapture)
             apply()
         }
     }
@@ -131,6 +134,7 @@ class CameraPreferencesManager(context: Context) {
             hudStyle = hudStyle,
             refreshRateMode = refreshRateMode,
             showGrid = prefs.getBoolean("showGrid", base.showGrid),
+            showHistogram = prefs.getBoolean("showHistogram", base.showHistogram),
             volumeButtonShutterEnabled = prefs.getBoolean("volumeButtonShutter", base.volumeButtonShutterEnabled),
             useMaxSensorArea = prefs.getBoolean("useMaxSensorArea", base.useMaxSensorArea),
             hdrBracketingEnabled = prefs.getBoolean("hdrBracketing", base.hdrBracketingEnabled),
@@ -187,6 +191,11 @@ class CameraPreferencesManager(context: Context) {
             updateFeedUrl = prefs.getString("updateFeedUrl", "") ?: "",
             remindAfterMinutes = prefs.getInt("remindAfterMinutes", 15).coerceIn(1, 1440),
             remindSnoozeUntilMs = prefs.getLong("remindSnoozeUntilMs", 0L),
+            releaseHardening = ReleaseHardeningConfig(
+                thermalAutoThrottleEnabled = prefs.getBoolean("rhThermalAuto", true),
+                resetTransientLocksOnLaunch = prefs.getBoolean("rhResetLocks", true),
+                keepScreenAwakeDuringCapture = prefs.getBoolean("rhKeepAwake", true)
+            ),
             customLutStrength = prefs.getFloat("customLutStrength", 1.0f).coerceIn(0f, 1f)
         )
     }
@@ -363,6 +372,10 @@ class CameraPreferencesManager(context: Context) {
                 ultraHdrEnabled = true
             )
         }
+    }
+
+    fun resetAllPreferencesToDefaults() {
+        prefs.edit().clear().apply()
     }
 
     private inline fun <reified T : Enum<T>> enumOrDefault(name: String?, fallback: T): T {

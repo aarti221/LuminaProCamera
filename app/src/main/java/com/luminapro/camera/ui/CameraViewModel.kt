@@ -1591,6 +1591,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showToast(if (next) "Motion Photo ON (${cur.clipDurationSec}s)" else "Motion Photo OFF")
     }
 
+    // =========================================================================
+    // PART 19: RELEASE & SETTINGS HARDENING
+    // =========================================================================
+    fun updateReleaseHardening(transform: (ReleaseHardeningConfig) -> ReleaseHardeningConfig) {
+        _uiState.update { s ->
+            s.copy(releaseHardening = transform(s.releaseHardening))
+        }
+        persistSettingsNow()
+    }
+
+    fun resetAllCameraSettingsToDefaults() {
+        panoramaJob?.cancel()
+        panoramaStitcher.reset()
+        prefsManager.resetAllPreferencesToDefaults()
+        _activeCustomLutData.value = null
+        _uiState.update {
+            CameraUiState(
+                customLuts = _uiState.value.customLuts,
+                customPresets = prefsManager.listPresetSummaries(),
+                capabilities = it.capabilities,
+                activeRefreshRateHz = it.activeRefreshRateHz,
+                maxRefreshRateHz = it.maxRefreshRateHz
+            )
+        }
+        showToast("Reset all camera settings to defaults")
+    }
+
     fun cycleMotionPhotoDuration() {
         val cur = _uiState.value.motionPhotoConfig
         val nextSec = when (cur.clipDurationSec) {

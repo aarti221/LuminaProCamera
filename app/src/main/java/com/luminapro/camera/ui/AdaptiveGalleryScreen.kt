@@ -757,11 +757,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -1488,16 +1484,14 @@ fun ColorGradingEditorScreen(
         editorBorderStyle
     ) {
         val rawBase = originalBitmap ?: return@LaunchedEffect
+        val baseSrc = if (rawDevelopParams != RawDevelopParams()) {
+            viewModel.mediaExport.developPhotoWithRawControls(rawBase, rawDevelopParams)
+        } else rawBase
         val sidecar = portraitSidecar
         val ctrl = maskController
         val useManualMask = manualStudioEnabled && ctrl != null
 
         val out = withContext(Dispatchers.Default) {
-            // RAW develop is a full-frame pixel loop — keep it off the main thread
-            // (it previously ran in the LaunchedEffect body, janking every slider tick).
-            val baseSrc = if (rawDevelopParams != RawDevelopParams()) {
-                viewModel.mediaExport.developPhotoWithRawControls(rawBase, rawDevelopParams)
-            } else rawBase
             val bokehStage = when {
                 useManualMask -> {
                     val depthMap = Bitmap.createBitmap(baseSrc.width, baseSrc.height, Bitmap.Config.ARGB_8888)
@@ -1736,14 +1730,9 @@ fun ColorGradingEditorScreen(
                                 }
 
                                 if (fullBase != null) {
-                                    // RAW develop was preview-only: apply it to the export
-                                    // source too, otherwise saved photos lose the adjustments.
-                                    val gradeSrc = if (rawDevelopParams != RawDevelopParams()) {
-                                        viewModel.mediaExport.developPhotoWithRawControls(fullBase, rawDevelopParams)
-                                    } else fullBase
                                     val fullDst = Bitmap.createBitmap(fullBase.width, fullBase.height, Bitmap.Config.ARGB_8888)
                                     NativeImageEngine.nativeApplyColorGrade(
-                                        srcBitmap = gradeSrc,
+                                        srcBitmap = fullBase,
                                         dstBitmap = fullDst,
                                         exposure = params.exposure,
                                         contrast = params.contrast,
@@ -1757,7 +1746,6 @@ fun ColorGradingEditorScreen(
                                         vignette = params.vignette,
                                         lutPreset = params.profile.lutIndex
                                     )
-                                    if (gradeSrc !== fullBase && !gradeSrc.isRecycled) gradeSrc.recycle()
                                     val prefix = when {
                                         useManualExport -> "LUMINA_PORTRAIT_STUDIO"
                                         portraitSidecar != null -> "LUMINA_REFOCUS"

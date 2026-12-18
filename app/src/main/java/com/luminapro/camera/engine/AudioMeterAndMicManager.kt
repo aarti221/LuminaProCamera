@@ -270,18 +270,7 @@ class AudioMeterAndMicManager(private val context: Context) {
 
     fun stopPreviewMetering() {
         isMonitoring = false
-        // Force the blocking AudioRecord.read() to return so the mic is actually
-        // released before a following MediaRecorder claims it (recording start).
-        try {
-            audioRecord?.stop()
-        } catch (_: Exception) {
-        }
         monitorThread?.interrupt()
-        try {
-            monitorThread?.join(600L)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
         monitorThread = null
     }
 
@@ -289,10 +278,7 @@ class AudioMeterAndMicManager(private val context: Context) {
      * Converts MediaRecorder.maxAmplitude (0..32767) into smooth stereo AudioMeterState during active REC.
      */
     fun computeStateFromRecorderAmplitude(maxAmp: Int): AudioMeterState {
-        // Apply the same digital mic gain as the preview meter so levels don't
-        // jump when recording starts (MediaRecorder itself has no gain API).
-        val gainLinear = 10.0.pow(activeConfig.gainDb.toDouble() / 20.0)
-        val normAmp = ((maxAmp.toDouble() / 32768.0) * gainLinear).coerceIn(0.001, 1.0)
+        val normAmp = (maxAmp.toDouble() / 32768.0).coerceIn(0.001, 1.0)
         val db = (20.0 * log10(normAmp)).toFloat().coerceIn(-60f, 0f)
         val norm = ((db + 60f) / 60f).coerceIn(0f, 1f)
         peakLeft = max(norm, (peakLeft - 0.025f).coerceAtLeast(0f))

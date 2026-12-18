@@ -264,6 +264,14 @@ data class RawDevelopParams(
     val clarityStrength: Float = 0.20f // 0f..1f
 )
 
+// Part 19: Release & Settings Hardening (Thermal Guard, Auto-Reset on Launch & Diagnostic Snapshot)
+@Immutable
+data class ReleaseHardeningConfig(
+    val thermalAutoThrottleEnabled: Boolean = true,
+    val resetTransientLocksOnLaunch: Boolean = true,
+    val keepScreenAwakeDuringCapture: Boolean = true
+)
+
 @Immutable
 data class VectorscopeData(
     val bins: Int = 32,
@@ -709,6 +717,8 @@ data class CameraUiState(
     val panoramaState: PanoramaCaptureState = PanoramaCaptureState(),
     // Part 18: Motion Photo toggle & Ultra HDR HEIC support
     val motionPhotoConfig: MotionPhotoConfig = MotionPhotoConfig(),
+    // Part 19: Release & Settings Hardening
+    val releaseHardening: ReleaseHardeningConfig = ReleaseHardeningConfig(),
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),

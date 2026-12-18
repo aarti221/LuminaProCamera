@@ -28,7 +28,6 @@ import com.luminapro.camera.model.MediaExifDetails
 import com.luminapro.camera.model.OutputFormat
 import com.luminapro.camera.model.RawDevelopParams
 import kotlin.math.pow
-import kotlin.math.roundToInt
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import java.io.File
 import java.text.SimpleDateFormat

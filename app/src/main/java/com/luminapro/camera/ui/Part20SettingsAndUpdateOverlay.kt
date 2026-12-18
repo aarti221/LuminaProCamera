@@ -335,6 +335,54 @@ fun Part20SettingsSheet(
                             )
                         )
                     }
+
+                    // 3. Part 19: Release & Settings Hardening
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(GlassSurface)
+                            .border(1.dp, AppleGold.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Release & Settings Hardening",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ChoiceChip(
+                                label = "Thermal Guard",
+                                active = state.releaseHardening.thermalAutoThrottleEnabled,
+                                accent = MintOptimal
+                            ) {
+                                viewModel.updateReleaseHardening {
+                                    it.copy(thermalAutoThrottleEnabled = !it.thermalAutoThrottleEnabled)
+                                }
+                            }
+                            ChoiceChip(
+                                label = "Clear Locks on Start",
+                                active = state.releaseHardening.resetTransientLocksOnLaunch,
+                                accent = CyanPeak
+                            ) {
+                                viewModel.updateReleaseHardening {
+                                    it.copy(resetTransientLocksOnLaunch = !it.resetTransientLocksOnLaunch)
+                                }
+                            }
+                            ChoiceChip(
+                                label = "Reset Defaults",
+                                active = false,
+                                accent = LeicaRed
+                            ) {
+                                viewModel.resetAllCameraSettingsToDefaults()
+                            }
+                        }
+                    }
                 }
             }
         }
