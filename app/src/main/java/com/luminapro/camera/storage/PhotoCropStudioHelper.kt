@@ -100,8 +100,10 @@ object PhotoCropStudioHelper {
 
         val pxLeft = (l * working.width).roundToInt().coerceIn(0, (working.width - 2).coerceAtLeast(0))
         val pxTop = (t * working.height).roundToInt().coerceIn(0, (working.height - 2).coerceAtLeast(0))
-        val pxW = ((r - l) * working.width).roundToInt().coerceIn(16, (working.width - pxLeft).coerceAtLeast(16))
-        val pxH = ((b - t) * working.height).roundToInt().coerceIn(16, (working.height - pxTop).coerceAtLeast(16))
+        // Clamp crop size to the pixels actually remaining (a 16px floor can exceed
+        // the bitmap on tiny sources / extreme crop positions -> createBitmap throws).
+        val pxW = ((r - l) * working.width).roundToInt().coerceIn(1, (working.width - pxLeft).coerceAtLeast(1))
+        val pxH = ((b - t) * working.height).roundToInt().coerceIn(1, (working.height - pxTop).coerceAtLeast(1))
 
         if (pxLeft == 0 && pxTop == 0 && pxW >= working.width - 2 && pxH >= working.height - 2) {
             return working
