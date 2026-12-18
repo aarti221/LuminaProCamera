@@ -36,10 +36,6 @@ class ProGpuViewfinderView(context: Context) : GLSurfaceView(context) {
         preserveEGLContextOnPause = true
         renderer = ProGpuCameraRenderer(this)
         setRenderer(renderer)
-        // Keep the renderer alive while the camera is open. SurfaceTexture callbacks can
-        // race with camera startup on some OEMs; continuous rendering lets us latch the
-        // first producer buffer as soon as it exists and prevents a permanently black
-        // viewfinder when the first onFrameAvailable callback is missed.
         renderMode = RENDERMODE_CONTINUOUSLY
     }
 
@@ -298,31 +294,6 @@ void main() {
 }
 """
 
-        // Minimal external-texture fallback. If the feature-rich shader fails to compile/link on
-        // an OEM GPU, the camera preview must still be visible instead of leaving a black viewfinder.
-        private const val FALLBACK_VERTEX_SHADER_ES3 = """#version 300 es
-layout(location = 0) in vec2 aPosition;
-layout(location = 1) in vec2 aTexCoord;
-uniform mat4 uMvpMatrix;
-uniform mat4 uStMatrix;
-out vec2 vTexCoord;
-void main() {
-    gl_Position = uMvpMatrix * vec4(aPosition, 0.0, 1.0);
-    vTexCoord = (uStMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
-}
-"""
-
-        private const val FALLBACK_FRAGMENT_SHADER_ES3 = """#version 300 es
-#extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
-uniform samplerExternalOES uCameraTex;
-in vec2 vTexCoord;
-out vec4 fragColor;
-void main() {
-    fragColor = texture(uCameraTex, vTexCoord);
-}
-"""
-
         // ESSL 1.00 Compatibility Fallback (for GPUs lacking GL_OES_EGL_image_external_essl3)
         private const val VERTEX_SHADER_ES2 = """
 attribute vec2 aPosition;
@@ -388,6 +359,24 @@ void main() {
     gl_FragColor = vec4(color, 1.0);
 }
 """
+        // Minimal external-texture renderer used only as an automatic recovery path.
+        // Some OEM GLES drivers accept the advanced shader but return a black external
+        // texture when one of the optional processing uniforms is active.
+        private const val SAFE_FRAGMENT_SHADER_ES3 = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+in vec2 vTexCoord;
+out vec4 fragColor;
+void main() { fragColor = vec4(texture(uCameraTex, vTexCoord).rgb, 1.0); }
+"""
+
+        private const val SAFE_FRAGMENT_SHADER_ES2 = """#extension GL_OES_EGL_image_external : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+varying vec2 vTexCoord;
+void main() { gl_FragColor = vec4(texture2D(uCameraTex, vTexCoord).rgb, 1.0); }
+"""
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -413,6 +402,10 @@ void main() {
     private var viewHeight = 1920
 
     private var program = 0
+    private var safeProgram = 0
+    private var safeCameraTexLoc = -1
+    private var useSafeProgram = false
+    private var blackAdvancedFrames = 0
     private var oesTexId = 0
     private var surfaceTexture: SurfaceTexture? = null
     private var frameAvailable = false
@@ -517,13 +510,13 @@ void main() {
 
         program = buildProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
         if (program == 0) {
-            Log.w(TAG, "Feature-rich ES3 external shader failed; trying minimal camera-texture shader")
-            program = buildProgram(FALLBACK_VERTEX_SHADER_ES3, FALLBACK_FRAGMENT_SHADER_ES3)
-        }
-        if (program == 0) {
-            Log.w(TAG, "Minimal ES3 external shader failed, falling back to ESSL 1.00")
+            Log.w(TAG, "ES3 external shader failed, falling back to ESSL 1.00")
             program = buildProgram(VERTEX_SHADER_ES2, FRAGMENT_SHADER_ES2)
         }
+
+        safeProgram = buildProgram(VERTEX_SHADER_ES3, SAFE_FRAGMENT_SHADER_ES3)
+        if (safeProgram == 0) safeProgram = buildProgram(VERTEX_SHADER_ES2, SAFE_FRAGMENT_SHADER_ES2)
+        if (safeProgram != 0) safeCameraTexLoc = GLES30.glGetUniformLocation(safeProgram, "uCameraTex")
 
         if (program != 0) {
             aPositionLoc = GLES30.glGetAttribLocation(program, "aPosition")
@@ -549,9 +542,6 @@ void main() {
             uPipTexLoc = GLES30.glGetUniformLocation(program, "uPipTex")
             uPipStMatrixLoc = GLES30.glGetUniformLocation(program, "uPipStMatrix")
             uDualCamLayoutLoc = GLES30.glGetUniformLocation(program, "uDualCamLayout")
-            Log.i(TAG, "Viewfinder GL program ready: $program")
-        } else {
-            Log.e(TAG, "No usable viewfinder shader program could be created")
         }
 
         val texIds = IntArray(1)
@@ -588,10 +578,7 @@ void main() {
             glView.requestRender()
         }
         surfaceTexture = st
-        // Ask for an initial frame even if the first producer callback races with renderer setup.
-        synchronized(this) { frameAvailable = true }
         mainHandler.post { onSurfaceTextureReady?.invoke(st) }
-        glView.requestRender()
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -603,16 +590,15 @@ void main() {
 
     override fun onDrawFrame(gl: GL10?) {
         val st = surfaceTexture ?: return
-        // updateTexImage() is safe to attempt continuously. If the producer has not
-        // submitted a buffer yet it throws; once Camera2 submits one, the next frame
-        // immediately latches it. This is more reliable than depending exclusively on
-        // SurfaceTexture's first callback on OEM camera stacks.
-        synchronized(this) { frameAvailable = false }
+        // Always latch the newest camera buffer. Relying only on onFrameAvailable can
+        // leave the SurfaceTexture frozen on some OEM camera/GL implementations
+        // (the camera can still capture JPEGs while the preview stays black).
         try {
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
+            synchronized(this) { frameAvailable = false }
         } catch (_: RuntimeException) {
-            // No camera buffer yet; keep drawing the cleared frame until one arrives.
+            // No new buffer yet; keep rendering the last valid texture.
         }
         val shouldLatchPip = synchronized(this) {
             val pAvail = pipFrameAvailable
@@ -640,7 +626,10 @@ void main() {
         GLES30.glViewport(0, 0, viewWidth, viewHeight)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-        drawQuad(
+        if (useSafeProgram && safeProgram != 0) {
+            drawSafeQuad(mvpMatrix)
+        } else {
+            drawQuad(
             matrix = mvpMatrix,
             lutPreset = cfg.lutPreset,
             logAssist = if (cfg.logToRec709Assist) 1 else 0,
@@ -656,7 +645,8 @@ void main() {
             falseColor = if (cfg.falseColorEnabled) 1 else 0,
             customLutStrength = cfg.customLutStrength,
             dualCamLayoutCode = cfg.dualCamLayout.shaderCode
-        )
+            )
+        }
 
         val pipGrabCb = pendingPipGrabCallback
         if (pipGrabCb != null) {
@@ -697,6 +687,41 @@ void main() {
 
         readbackBytes.rewind()
         GLES30.glReadPixels(0, 0, FBO_W, FBO_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readbackBytes)
+
+        // If the advanced shader is producing a genuinely black frame while the
+        // external camera texture is alive, verify with a minimal shader and switch
+        // automatically. This keeps the camera usable on problematic OEM GLES drivers.
+        var advancedMean = 0L
+        var p = 0
+        while (p < FBO_W * FBO_H) {
+            val i = p shl 2
+            advancedMean += ((77 * (readbackBytes.get(i).toInt() and 255) +
+                    150 * (readbackBytes.get(i + 1).toInt() and 255) +
+                    29 * (readbackBytes.get(i + 2).toInt() and 255)) shr 8)
+            p++
+        }
+        advancedMean /= (FBO_W * FBO_H).toLong()
+        if (!useSafeProgram && safeProgram != 0 && advancedMean < 2L) {
+            drawSafeQuad(fboMvpMatrix)
+            val safeBytes = ByteBuffer.allocateDirect(FBO_W * FBO_H * 4).order(ByteOrder.nativeOrder())
+            GLES30.glReadPixels(0, 0, FBO_W, FBO_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, safeBytes)
+            safeBytes.rewind()
+            var safeMean = 0L
+            p = 0
+            while (p < FBO_W * FBO_H) {
+                val i = p shl 2
+                safeMean += ((77 * (safeBytes.get(i).toInt() and 255) +
+                        150 * (safeBytes.get(i + 1).toInt() and 255) +
+                        29 * (safeBytes.get(i + 2).toInt() and 255)) shr 8)
+                p++
+            }
+            safeMean /= (FBO_W * FBO_H).toLong()
+            if (safeMean > advancedMean + 2L) {
+                useSafeProgram = true
+                blackAdvancedFrames = 0
+                Log.w(TAG, "Advanced preview shader is black; switching to safe camera-texture renderer")
+            }
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         if (cfg.histogramEnabled) {
@@ -902,6 +927,29 @@ void main() {
             scores[pIdx] = if (samples > 0) (edgeEnergy.toFloat() / samples.toFloat()) else 0f
         }
         return scores
+    }
+
+    private fun drawSafeQuad(matrix: FloatArray) {
+        if (safeProgram == 0 || safeCameraTexLoc < 0) return
+        GLES30.glUseProgram(safeProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glUniform1i(safeCameraTexLoc, 0)
+        val mvp = GLES30.glGetUniformLocation(safeProgram, "uMvpMatrix")
+        val st = GLES30.glGetUniformLocation(safeProgram, "uStMatrix")
+        if (mvp >= 0) GLES30.glUniformMatrix4fv(mvp, 1, false, matrix, 0)
+        if (st >= 0) GLES30.glUniformMatrix4fv(st, 1, false, stMatrix, 0)
+        quadVertices.position(0)
+        val pos = GLES30.glGetAttribLocation(safeProgram, "aPosition")
+        val tex = GLES30.glGetAttribLocation(safeProgram, "aTexCoord")
+        GLES30.glEnableVertexAttribArray(pos)
+        GLES30.glVertexAttribPointer(pos, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+        quadVertices.position(2)
+        GLES30.glEnableVertexAttribArray(tex)
+        GLES30.glVertexAttribPointer(tex, 2, GLES30.GL_FLOAT, false, 16, quadVertices)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glDisableVertexAttribArray(pos)
+        GLES30.glDisableVertexAttribArray(tex)
     }
 
     private fun drawQuad(
