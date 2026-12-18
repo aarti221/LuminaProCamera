@@ -1581,6 +1581,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // =========================================================================
+    // PART 18: MOTION PHOTO + ULTRA HDR HEIC + RAW DNG DEVELOP CONTROLS
+    // =========================================================================
+    fun toggleMotionPhoto() {
+        val cur = _uiState.value.motionPhotoConfig
+        val next = !cur.enabled
+        _uiState.update { it.copy(motionPhotoConfig = cur.copy(enabled = next)) }
+        showToast(if (next) "Motion Photo ON (${cur.clipDurationSec}s)" else "Motion Photo OFF")
+    }
+
+    fun cycleMotionPhotoDuration() {
+        val cur = _uiState.value.motionPhotoConfig
+        val nextSec = when (cur.clipDurationSec) {
+            1 -> 2
+            2 -> 3
+            else -> 1
+        }
+        _uiState.update { it.copy(motionPhotoConfig = cur.copy(enabled = true, clipDurationSec = nextSec)) }
+        showToast("Motion Clip Length: ${nextSec}s")
+    }
+
     fun toggleLogToRec709Assist() {
         val next = !_uiState.value.logToRec709Assist
         _uiState.update { it.copy(logToRec709Assist = next) }
@@ -2207,13 +2228,38 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                     val graded = applyColorProfile(base, state.colorProfile)
-                    val uri = mediaExport.saveBitmap(
-                        bitmap = graded,
-                        format = state.outputFormat,
-                        prefix = "LUMINA_PHOTO",
-                        exifDescription = "Lumina Pro ${state.colorProfile.label}",
-                        gpsLocation = gpsLoc
-                    )
+                    val useUhdrHeic = state.ultraHdrEnabled && state.capabilities.supportsUltraHdrGainmap && state.outputFormat == OutputFormat.HEIC
+                    val uri = if (state.motionPhotoConfig.enabled) {
+                        val motionClip = mediaExport.createVideoOutputFile(prefix = "LUMINA_MC_TMP")
+                        val recOk = cameraController.startTimelapseRecording(
+                            outputFile = motionClip,
+                            intervalSeconds = 0.25f,
+                            resolution = VideoResolution.FHD_1080P,
+                            bitrateMbps = 45,
+                            onError = {}
+                        )
+                        if (recOk) {
+                            delay((state.motionPhotoConfig.clipDurationSec * 650L).coerceIn(500L, 2200L))
+                            cameraController.stopVideoRecording {}
+                        }
+                        mediaExport.saveMotionPhotoWithClip(
+                            stillBitmap = graded,
+                            motionClipFile = if (motionClip.exists()) motionClip else null,
+                            format = state.outputFormat,
+                            embedUltraHdrGainmap = useUhdrHeic,
+                            gpsLocation = gpsLoc
+                        )
+                    } else {
+                        mediaExport.saveBitmap(
+                            bitmap = graded,
+                            format = state.outputFormat,
+                            prefix = "LUMINA_PHOTO",
+                            exifDescription = "Lumina Pro ${state.colorProfile.label}",
+                            embedUltraHdrGainmap = useUhdrHeic,
+                            maxHdrBoostRatio = 4.0f,
+                            gpsLocation = gpsLoc
+                        )
+                    }
                     if (graded !== base) graded.recycle()
                     base.recycle()
                     finishCapture(uri, "Saved ${state.outputFormat.label}")

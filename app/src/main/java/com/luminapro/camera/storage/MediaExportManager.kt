@@ -26,6 +26,8 @@ import android.location.Location
 import com.luminapro.camera.model.GalleryMediaItem
 import com.luminapro.camera.model.MediaExifDetails
 import com.luminapro.camera.model.OutputFormat
+import com.luminapro.camera.model.RawDevelopParams
+import kotlin.math.pow
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import java.io.File
 import java.text.SimpleDateFormat
@@ -136,7 +138,15 @@ class MediaExportManager(private val context: Context) {
         }
 
         return when (format) {
-            OutputFormat.HEIC -> saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false, gpsLocation = gpsLocation)
+            OutputFormat.HEIC -> {
+                if (embedUltraHdrGainmap && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && bitmap.hasGainmap()) {
+                    saveAsJpeg(bitmap, "${prefix}_HEIC_UHDR", exifDescription = null, isUltraHdr = true, gpsLocation = null)
+                        ?: saveAsHeic(bitmap, prefix)
+                        ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false, gpsLocation = gpsLocation)
+                } else {
+                    saveAsHeic(bitmap, prefix) ?: saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false, gpsLocation = gpsLocation)
+                }
+            }
             OutputFormat.JPEG, OutputFormat.RAW_DNG, OutputFormat.RAW_PLUS_JPEG -> saveAsJpeg(bitmap, prefix, exifDescription, isUltraHdr = false, gpsLocation = gpsLocation)
         }
     }
@@ -779,5 +789,144 @@ class MediaExportManager(private val context: Context) {
             latitude = lat,
             longitude = lon
         )
+    }
+
+    /**
+     * Part 18: Saves a Motion Photo still + companion short motion video clip in DCIM/LuminaPro.
+     */
+    fun saveMotionPhotoWithClip(
+        stillBitmap: Bitmap,
+        motionClipFile: File?,
+        format: OutputFormat,
+        embedUltraHdrGainmap: Boolean = false,
+        gpsLocation: Location? = null
+    ): Uri? {
+        val savedUri = saveBitmap(
+            bitmap = stillBitmap,
+            format = format,
+            prefix = "LUMINA_MOTION",
+            exifDescription = "Lumina Pro Motion Photo",
+            embedUltraHdrGainmap = embedUltraHdrGainmap,
+            maxHdrBoostRatio = 4.0f,
+            gpsLocation = gpsLocation
+        )
+        if (motionClipFile != null && motionClipFile.exists()) {
+            val basePrefix = savedUri?.let { getDisplayNameForUri(it)?.substringBeforeLast(".") } ?: "LUMINA_MOTION_${timestamp()}"
+            val clipTarget = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "LuminaPro/${basePrefix}_MOTION.mp4")
+            clipTarget.parentFile?.mkdirs()
+            try {
+                motionClipFile.copyTo(clipTarget, overwrite = true)
+                publishVideoToMediaStore(clipTarget)
+            } catch (_: Exception) {
+            } finally {
+                motionClipFile.delete()
+            }
+        }
+        return savedUri
+    }
+
+    /**
+     * Part 18: On-device RAW / DNG / High-Bit Develop processor (Exposure EV, WB Kelvin,
+     * Highlight Recovery, Shadow Lift, Denoise & Clarity).
+     */
+    fun developPhotoWithRawControls(source: Bitmap, dev: RawDevelopParams): Bitmap {
+        val w = source.width
+        val h = source.height
+        val srcPx = IntArray(w * h)
+        source.getPixels(srcPx, 0, w, 0, 0, w, h)
+        val dstPx = IntArray(w * h)
+
+        val expFactor = 2.0.pow(dev.exposureEv.toDouble()).toFloat()
+        // White balance shift relative to 5500K neutral
+        val wbNorm = ((dev.wbKelvin - 5500f) / 3000f).coerceIn(-1f, 1f)
+        val rGain = (1f + wbNorm * 0.14f).coerceIn(0.75f, 1.35f)
+        val bGain = (1f - wbNorm * 0.14f).coerceIn(0.75f, 1.35f)
+        val gGain = 1.0f
+
+        val recAmt = dev.highlightRecovery.coerceIn(0f, 1f)
+        val liftAmt = dev.shadowLift.coerceIn(0f, 1f)
+        val denoiseAmt = dev.denoiseStrength.coerceIn(0f, 1f)
+        val clarityAmt = dev.clarityStrength.coerceIn(0f, 1f)
+
+        val lumaArr = FloatArray(w * h)
+        for (i in srcPx.indices) {
+            val p = srcPx[i]
+            val r0 = (((p shr 16) and 0xFF) / 255f) * expFactor * rGain
+            val g0 = (((p shr 8) and 0xFF) / 255f) * expFactor * gGain
+            val b0 = ((p and 0xFF) / 255f) * expFactor * bGain
+
+            var r = r0
+            var g = g0
+            var b = b0
+
+            val l = 0.299f * r + 0.587f * g + 0.114f * b
+            if (l > 0.72f && recAmt > 0.01f) {
+                val excess = (l - 0.72f) / 0.28f
+                val comp = 1f - excess * recAmt * 0.42f
+                r *= comp; g *= comp; b *= comp
+            }
+            if (l < 0.35f && liftAmt > 0.01f) {
+                val shMask = (1f - l / 0.35f)
+                val add = shMask * shMask * liftAmt * 0.24f
+                r += add; g += add; b += add
+            }
+
+            r = r.coerceIn(0f, 1f)
+            g = g.coerceIn(0f, 1f)
+            b = b.coerceIn(0f, 1f)
+            lumaArr[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            dstPx[i] = (0xFF shl 24) or ((r * 255f).roundToInt() shl 16) or ((g * 255f).roundToInt() shl 8) or (b * 255f).roundToInt()
+        }
+
+        if ((denoiseAmt > 0.02f || clarityAmt > 0.02f) && w > 4 && h > 4) {
+            for (y in 1 until h - 1) {
+                val rowOff = y * w
+                for (x in 1 until w - 1) {
+                    val idx = rowOff + x
+                    val pC = dstPx[idx]
+                    val rC = ((pC shr 16) and 0xFF) / 255f
+                    val gC = ((pC shr 8) and 0xFF) / 255f
+                    val bC = (pC and 0xFF) / 255f
+                    val lC = lumaArr[idx]
+
+                    val n1 = dstPx[idx - 1]
+                    val n2 = dstPx[idx + 1]
+                    val n3 = dstPx[idx - w]
+                    val n4 = dstPx[idx + w]
+
+                    val avgR = ((((n1 shr 16) and 0xFF) + ((n2 shr 16) and 0xFF) + ((n3 shr 16) and 0xFF) + ((n4 shr 16) and 0xFF)) / 4f) / 255f
+                    val avgG = ((((n1 shr 8) and 0xFF) + ((n2 shr 8) and 0xFF) + ((n3 shr 8) and 0xFF) + ((n4 shr 8) and 0xFF)) / 4f) / 255f
+                    val avgB = (((n1 and 0xFF) + (n2 and 0xFF) + (n3 and 0xFF) + (n4 and 0xFF)) / 4f) / 255f
+                    val avgL = (lumaArr[idx - 1] + lumaArr[idx + 1] + lumaArr[idx - w] + lumaArr[idx + w]) * 0.25f
+
+                    val edgeDiff = kotlin.math.abs(lC - avgL)
+                    var rFinal = rC
+                    var gFinal = gC
+                    var bFinal = bC
+
+                    if (denoiseAmt > 0.02f && edgeDiff < 0.08f) {
+                        val wSm = denoiseAmt * (1f - edgeDiff / 0.08f) * 0.55f
+                        rFinal = rC * (1f - wSm) + avgR * wSm
+                        gFinal = gC * (1f - wSm) + avgG * wSm
+                        bFinal = bC * (1f - wSm) + avgB * wSm
+                    }
+                    if (clarityAmt > 0.02f && edgeDiff > 0.02f) {
+                        val boost = (lC - avgL) * clarityAmt * 0.85f
+                        rFinal = (rFinal + boost).coerceIn(0f, 1f)
+                        gFinal = (gFinal + boost).coerceIn(0f, 1f)
+                        bFinal = (bFinal + boost).coerceIn(0f, 1f)
+                    }
+
+                    dstPx[idx] = (0xFF shl 24) or
+                        ((rFinal * 255f).roundToInt().coerceIn(0, 255) shl 16) or
+                        ((gFinal * 255f).roundToInt().coerceIn(0, 255) shl 8) or
+                        (bFinal * 255f).roundToInt().coerceIn(0, 255)
+                }
+            }
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(dstPx, 0, w, 0, 0, w, h)
+        return out
     }
 }

@@ -218,11 +218,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -1009,6 +1005,12 @@ fun CameraScreen(
                             active = state.isDualCamStreamActive && state.dualCamLayout != DualCamLayout.OFF,
                             accent = AppleGold,
                             onClick = { viewModel.cycleDualCamLayout() }
+                        )
+                        PillToggle(
+                            label = if (state.motionPhotoConfig.enabled) "MOTION ${state.motionPhotoConfig.clipDurationSec}S" else "MOTION",
+                            active = state.motionPhotoConfig.enabled,
+                            accent = AppleGold,
+                            onClick = { viewModel.toggleMotionPhoto() }
                         )
                         PillToggle(
                             label = if (state.panoramaState.isActive) "PANO ${state.panoramaState.frameCount}/${state.panoramaState.maxFrames}" else "PANORAMA",

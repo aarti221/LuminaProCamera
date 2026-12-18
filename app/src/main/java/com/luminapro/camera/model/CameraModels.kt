@@ -246,6 +246,24 @@ data class PanoramaCaptureState(
     val statusText: String = "Slowly pan horizontally"
 )
 
+// Part 18: Motion Photos, Ultra HDR HEIC Gainmap & On-Device RAW DNG Develop Studio
+@Immutable
+data class MotionPhotoConfig(
+    val enabled: Boolean = false,
+    val clipDurationSec: Int = 2, // 1s, 2s, or 3s motion snippet
+    val includeAudio: Boolean = true
+)
+
+@Immutable
+data class RawDevelopParams(
+    val exposureEv: Float = 0f, // -2.0f..+2.0f linear exposure
+    val wbKelvin: Int = 5500, // 2800..8500K
+    val highlightRecovery: Float = 0.25f, // 0f..1f
+    val shadowLift: Float = 0.15f, // 0f..1f
+    val denoiseStrength: Float = 0.30f, // 0f..1f
+    val clarityStrength: Float = 0.20f // 0f..1f
+)
+
 @Immutable
 data class VectorscopeData(
     val bins: Int = 32,
@@ -689,6 +707,8 @@ data class CameraUiState(
     val updateDownloadProgress: Float = 0f,
     // Part 17: Live Panorama Stitcher State
     val panoramaState: PanoramaCaptureState = PanoramaCaptureState(),
+    // Part 18: Motion Photo toggle & Ultra HDR HEIC support
+    val motionPhotoConfig: MotionPhotoConfig = MotionPhotoConfig(),
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),

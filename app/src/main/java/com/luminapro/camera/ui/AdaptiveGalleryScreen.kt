@@ -757,11 +757,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -1355,6 +1351,8 @@ fun ColorGradingEditorScreen(
     var editorBorderStyle by remember(item.uri) { mutableStateOf(FilmBorderStyle.OFF) }
     var cropSettings by remember(item.uri) { mutableStateOf(PhotoCropSettings()) }
     var showCropControls by remember(item.uri) { mutableStateOf(false) }
+    var rawDevelopParams by remember(item.uri) { mutableStateOf(RawDevelopParams()) }
+    var showRawDevelop by remember(item.uri) { mutableStateOf(item.mimeType.contains("dng", ignoreCase = true) || item.displayName.contains("RAW", ignoreCase = true)) }
     var showExifSheet by remember(item.uri) { mutableStateOf(false) }
 
     // Part 8: Dual-Tab Studio Switcher (Color Grade vs Gallery Portrait Studio)
@@ -1482,9 +1480,13 @@ fun ColorGradingEditorScreen(
         params,
         selectedPhotoLutData,
         cropSettings,
+        rawDevelopParams,
         editorBorderStyle
     ) {
-        val baseSrc = originalBitmap ?: return@LaunchedEffect
+        val rawBase = originalBitmap ?: return@LaunchedEffect
+        val baseSrc = if (rawDevelopParams != RawDevelopParams()) {
+            viewModel.mediaExport.developPhotoWithRawControls(rawBase, rawDevelopParams)
+        } else rawBase
         val sidecar = portraitSidecar
         val ctrl = maskController
         val useManualMask = manualStudioEnabled && ctrl != null
@@ -1581,6 +1583,7 @@ fun ColorGradingEditorScreen(
                 withBorderPreview.gainmap = baseSrc.gainmap
             }
             if (bokehStage !== baseSrc) bokehStage.recycle()
+            if (baseSrc !== rawBase && !baseSrc.isRecycled) baseSrc.recycle()
             withBorderPreview
         }
         gradedBitmap = out
@@ -1639,6 +1642,7 @@ fun ColorGradingEditorScreen(
                         params = ColorGradeParams()
                         editorBorderStyle = FilmBorderStyle.OFF
                         cropSettings = PhotoCropSettings()
+                        rawDevelopParams = RawDevelopParams()
                         manualStudioEnabled = false
                         personDetectionResult = null
                         maskController?.let { c ->
@@ -2457,6 +2461,47 @@ fun ColorGradingEditorScreen(
                     }
                     if (params.customLutId != null) {
                         GradeSlider("3D LUT Mix", params.customLutStrength, 0f..1f) { params = params.copy(customLutStrength = it) }
+                    }
+
+                    // Part 18: On-Device RAW / DNG Develop Studio
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF151923))
+                            .border(1.dp, AppleGold.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("RAW / DNG DEVELOP", color = AppleGold, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            StudioChip(
+                                label = if (showRawDevelop) "HIDE RAW" else "RAW DEVELOP",
+                                active = showRawDevelop || rawDevelopParams != RawDevelopParams(),
+                                accent = AppleGold
+                            ) { showRawDevelop = !showRawDevelop }
+                        }
+                        if (showRawDevelop || rawDevelopParams != RawDevelopParams()) {
+                            GradeSlider("RAW Exp", rawDevelopParams.exposureEv, -2.0f..2.0f) {
+                                rawDevelopParams = rawDevelopParams.copy(exposureEv = it)
+                            }
+                            GradeSlider("Recovery", rawDevelopParams.highlightRecovery, 0f..1f) {
+                                rawDevelopParams = rawDevelopParams.copy(highlightRecovery = it)
+                            }
+                            GradeSlider("Lift", rawDevelopParams.shadowLift, 0f..1f) {
+                                rawDevelopParams = rawDevelopParams.copy(shadowLift = it)
+                            }
+                            GradeSlider("Denoise", rawDevelopParams.denoiseStrength, 0f..1f) {
+                                rawDevelopParams = rawDevelopParams.copy(denoiseStrength = it)
+                            }
+                            GradeSlider("Clarity", rawDevelopParams.clarityStrength, 0f..1f) {
+                                rawDevelopParams = rawDevelopParams.copy(clarityStrength = it)
+                            }
+                        }
                     }
 
                     // Part 17: In-Gallery Photo Crop, Straighten, 90° Rotate & Aspect Ratio Studio

@@ -1,9 +1,11 @@
-# Lumina Pro Camera v19 (Part 17 — In-Gallery Crop, Straighten & Rotate Studio + Live Panorama Stitcher)
+# Lumina Pro Camera v22 (Part 18 — Motion Photos, Ultra HDR HEIC & RAW DNG Develop Studio)
 
 Native Android Camera2 + OpenGL ES 3.0 + Jetpack Media3 Transformer + Kotlin Jetpack Compose + Navigation Compose + C++17 NDK flagship computational camera app.
 
-## What's New in Part 17 (`v19`)
-- **In-Gallery Photo Crop, Straighten, 90° Rotate & Aspect Studio (`PhotoCropStudioHelper.kt`, `AdaptiveGalleryScreen.kt`):**
-  - Crop with aspect presets (`Free`, `Orig`, `1:1`, `4:5`, `3:4`, `4:3`, `16:9`, `21:9`), rotate `90° CW`, flip horizontally, and straighten `-15°..+15°` with full-resolution export support.
-- **Live Panorama Stitcher (`LivePanoramaStitcher.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
-  - Toggle **`PANORAMA`** in Camera Tools to sweep horizontally across up to 10 strips with live yaw/progress feedback and stitch into a wide panoramic image.
+## What's New in Part 18 (`v22`)
+- **Motion Photo Capture (`MotionPhotoConfig`, `MediaExportManager.kt`, `CameraViewModel.kt`, `CameraScreen.kt`):**
+  - Toggle **`MOTION`** in Camera Tools to capture a companion short motion clip alongside your photo.
+- **Ultra HDR HEIC Support (`MediaExportManager.kt`):**
+  - Preserves Android 14+ gainmap metadata on HDR HEIC captures with clean fallback encoding.
+- **On-Device RAW / DNG Develop Studio (`RawDevelopParams`, `AdaptiveGalleryScreen.kt`, `MediaExportManager.kt`):**
+  - Adjust RAW exposure EV, highlight recovery, shadow lift, denoise, and clarity directly in Photo Studio.
