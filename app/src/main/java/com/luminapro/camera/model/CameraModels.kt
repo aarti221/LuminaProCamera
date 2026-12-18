@@ -201,6 +201,51 @@ data class ModeCustomizationSettings(
     val defaultProShutterAngle: CinemaShutterAngle = CinemaShutterAngle.AUTO
 )
 
+// Part 17: In-Gallery Photo Crop/Straighten/Rotate/Aspect Studio & Live Panorama Stitcher
+enum class CropAspectOption(val label: String, val ratio: Float?) {
+    FREE("Free", null),
+    ORIGINAL("Orig", -1f),
+    RATIO_1_1("1:1", 1.0f),
+    RATIO_4_5("4:5", 0.8f),
+    RATIO_3_4("3:4", 0.75f),
+    RATIO_4_3("4:3", 4.0f / 3.0f),
+    RATIO_16_9("16:9", 16.0f / 9.0f),
+    RATIO_21_9("21:9", 21.0f / 9.0f)
+}
+
+@Immutable
+data class PhotoCropSettings(
+    val aspectOption: CropAspectOption = CropAspectOption.FREE,
+    val straightenDeg: Float = 0f, // -15f..+15f
+    val quarterTurnsCw: Int = 0, // 0, 1, 2, 3 (90 deg CW increments)
+    val horizontalFlip: Boolean = false,
+    val cropLeft: Float = 0f, // 0f..1f normalized in post-rotation frame
+    val cropTop: Float = 0f,
+    val cropRight: Float = 1f,
+    val cropBottom: Float = 1f
+) {
+    val isModified: Boolean
+        get() = aspectOption != CropAspectOption.FREE ||
+            kotlin.math.abs(straightenDeg) > 0.05f ||
+            quarterTurnsCw != 0 ||
+            horizontalFlip ||
+            cropLeft > 0.005f ||
+            cropTop > 0.005f ||
+            cropRight < 0.995f ||
+            cropBottom < 0.995f
+}
+
+@Immutable
+data class PanoramaCaptureState(
+    val isActive: Boolean = false,
+    val frameCount: Int = 0,
+    val maxFrames: Int = 10,
+    val accumulatedYawDeg: Float = 0f,
+    val sweepDirection: Int = 0, // -1 left, +1 right, 0 undecided
+    val levelOk: Boolean = true,
+    val statusText: String = "Slowly pan horizontally"
+)
+
 @Immutable
 data class VectorscopeData(
     val bins: Int = 32,
@@ -642,6 +687,8 @@ data class CameraUiState(
     val remindSnoozeUntilMs: Long = 0L,
     val isDownloadingUpdate: Boolean = false,
     val updateDownloadProgress: Float = 0f,
+    // Part 17: Live Panorama Stitcher State
+    val panoramaState: PanoramaCaptureState = PanoramaCaptureState(),
     val histogram: HistogramData = HistogramData(),
     val waveform: WaveformData = WaveformData(),
     val vectorscope: VectorscopeData = VectorscopeData(),

@@ -64,6 +64,7 @@ import com.luminapro.camera.ai.GalleryPersonDetectionResult
 import com.luminapro.camera.nativebridge.NativeImageEngine
 import com.luminapro.camera.storage.FilmBorderMetadata
 import com.luminapro.camera.storage.FilmBorderRenderer
+import com.luminapro.camera.storage.PhotoCropStudioHelper
 import com.luminapro.camera.storage.PortraitSidecarData
 import com.luminapro.camera.ui.theme.*
 import kotlinx.coroutines.Dispatchers
@@ -756,11 +757,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -1352,6 +1349,8 @@ fun ColorGradingEditorScreen(
     var showOriginal by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
     var editorBorderStyle by remember(item.uri) { mutableStateOf(FilmBorderStyle.OFF) }
+    var cropSettings by remember(item.uri) { mutableStateOf(PhotoCropSettings()) }
+    var showCropControls by remember(item.uri) { mutableStateOf(false) }
     var showExifSheet by remember(item.uri) { mutableStateOf(false) }
 
     // Part 8: Dual-Tab Studio Switcher (Color Grade vs Gallery Portrait Studio)
@@ -1478,6 +1477,7 @@ fun ColorGradingEditorScreen(
         portraitBokehStyle,
         params,
         selectedPhotoLutData,
+        cropSettings,
         editorBorderStyle
     ) {
         val baseSrc = originalBitmap ?: return@LaunchedEffect
@@ -1545,12 +1545,17 @@ fun ColorGradingEditorScreen(
                 lutPreset = params.profile.lutIndex
             )
             val lutData = selectedPhotoLutData
-            val finalPreviewDst = if (lutData != null && params.customLutStrength > 0.01f) {
+            val lutStage = if (lutData != null && params.customLutStrength > 0.01f) {
                 val lutOut = Bitmap.createBitmap(dst.width, dst.height, Bitmap.Config.ARGB_8888)
                 NativeImageEngine.nativeApplyCube3dLut(dst, lutOut, lutData.rgbFloats, lutData.size, params.customLutStrength)
                 dst.recycle()
                 lutOut
             } else dst
+            val finalPreviewDst = if (cropSettings.isModified) {
+                val cropped = PhotoCropStudioHelper.applyCropAndTransform(lutStage, cropSettings)
+                if (cropped !== lutStage && !lutStage.isRecycled) lutStage.recycle()
+                cropped
+            } else lutStage
 
             val withBorderPreview = if (editorBorderStyle != FilmBorderStyle.OFF) {
                 val bBmp = FilmBorderRenderer.applyBorder(
@@ -1629,6 +1634,7 @@ fun ColorGradingEditorScreen(
                     IconButton(onClick = {
                         params = ColorGradeParams()
                         editorBorderStyle = FilmBorderStyle.OFF
+                        cropSettings = PhotoCropSettings()
                         manualStudioEnabled = false
                         personDetectionResult = null
                         maskController?.let { c ->
@@ -1738,12 +1744,17 @@ fun ColorGradingEditorScreen(
                                         else -> "LUMINA_GRADED"
                                     }
                                     val expLut = selectedPhotoLutData
-                                    val exportFinalBmp = if (expLut != null && params.customLutStrength > 0.01f) {
+                                    val lutFullStage = if (expLut != null && params.customLutStrength > 0.01f) {
                                         val lutFull = Bitmap.createBitmap(fullDst.width, fullDst.height, Bitmap.Config.ARGB_8888)
                                         NativeImageEngine.nativeApplyCube3dLut(fullDst, lutFull, expLut.rgbFloats, expLut.size, params.customLutStrength)
                                         fullDst.recycle()
                                         lutFull
                                     } else fullDst
+                                    val exportFinalBmp = if (cropSettings.isModified) {
+                                        val cBmp = PhotoCropStudioHelper.applyCropAndTransform(lutFullStage, cropSettings)
+                                        if (cBmp !== lutFullStage && !lutFullStage.isRecycled) lutFullStage.recycle()
+                                        cBmp
+                                    } else lutFullStage
                                     val exportWithBorder = if (editorBorderStyle != FilmBorderStyle.OFF) {
                                         val bFull = FilmBorderRenderer.applyBorder(
                                             source = exportFinalBmp,
@@ -2442,6 +2453,87 @@ fun ColorGradingEditorScreen(
                     }
                     if (params.customLutId != null) {
                         GradeSlider("3D LUT Mix", params.customLutStrength, 0f..1f) { params = params.copy(customLutStrength = it) }
+                    }
+
+                    // Part 17: In-Gallery Photo Crop, Straighten, 90° Rotate & Aspect Ratio Studio
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF151923))
+                            .border(1.dp, CyanPeak.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("CROP, STRAIGHTEN & ROTATE", color = CyanPeak, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                            StudioChip(
+                                label = if (showCropControls) "HIDE CROP" else "CROP STUDIO",
+                                active = showCropControls || cropSettings.isModified,
+                                accent = CyanPeak
+                            ) { showCropControls = !showCropControls }
+                        }
+
+                        if (showCropControls || cropSettings.isModified) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CropAspectOption.entries.forEach { opt ->
+                                    val active = cropSettings.aspectOption == opt
+                                    StudioChip(label = opt.label, active = active, accent = AppleGold) {
+                                        val rect = PhotoCropStudioHelper.computeCenteredAspectCropRect(
+                                            srcWidth = originalBitmap?.width ?: 1000,
+                                            srcHeight = originalBitmap?.height ?: 1000,
+                                            aspectOption = opt
+                                        )
+                                        cropSettings = cropSettings.copy(
+                                            aspectOption = opt,
+                                            cropLeft = rect[0],
+                                            cropTop = rect[1],
+                                            cropRight = rect[2],
+                                            cropBottom = rect[3]
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                StudioChip(label = "↻ 90° CW", active = false, accent = MintOptimal) {
+                                    cropSettings = cropSettings.copy(quarterTurnsCw = (cropSettings.quarterTurnsCw + 1) % 4)
+                                }
+                                StudioChip(label = "⇄ Flip H", active = cropSettings.horizontalFlip, accent = CyanPeak) {
+                                    cropSettings = cropSettings.copy(horizontalFlip = !cropSettings.horizontalFlip)
+                                }
+                                StudioChip(label = "Reset Crop", active = false, accent = LeicaRed) {
+                                    cropSettings = PhotoCropSettings()
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Straighten", color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp, modifier = Modifier.width(78.dp))
+                                Slider(
+                                    value = cropSettings.straightenDeg,
+                                    onValueChange = { deg -> cropSettings = cropSettings.copy(straightenDeg = deg) },
+                                    valueRange = -15f..15f,
+                                    modifier = Modifier.weight(1f),
+                                    colors = SliderDefaults.colors(thumbColor = CyanPeak, activeTrackColor = CyanPeak)
+                                )
+                                Text(
+                                    text = String.format("%+.1f°", cropSettings.straightenDeg),
+                                    color = CyanPeak,
+                                    fontSize = 10.5.sp,
+                                    modifier = Modifier.width(44.dp)
+                                )
+                            }
+                        }
                     }
 
                     // Part 13: Leica / Cine EXIF Film Border Switcher

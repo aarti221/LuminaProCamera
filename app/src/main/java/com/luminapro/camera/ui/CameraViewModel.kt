@@ -33,6 +33,7 @@ import com.luminapro.camera.storage.CameraPreferencesManager
 import com.luminapro.camera.storage.FilmBorderMetadata
 import com.luminapro.camera.storage.FilmBorderRenderer
 import com.luminapro.camera.storage.InAppUpdateManager
+import com.luminapro.camera.storage.LivePanoramaStitcher
 import com.luminapro.camera.storage.MediaExportManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -80,6 +81,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timelapseTimerJob: Job? = null
     private var selfTimerJob: Job? = null
     private var burstCaptureJob: Job? = null
+    private var panoramaJob: Job? = null
+    private val panoramaStitcher = LivePanoramaStitcher(maxFrames = 10)
     private var focusRackJob: Job? = null
     @Volatile
     private var stopLongExposureEarly: Boolean = false
@@ -1455,6 +1458,125 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (ok) {
                 showToast("Installer ready for ${rel.releaseKind.label} ${rel.versionName}")
+            }
+        }
+    }
+
+    // =========================================================================
+    // PART 17: LIVE PANORAMA STITCHER (HORIZONTAL SWEEP + OVERLAP BLENDING)
+    // =========================================================================
+    fun togglePanoramaCapture() {
+        val cur = _uiState.value.panoramaState
+        if (!cur.isActive) {
+            startPanoramaSweep()
+        } else {
+            finishPanoramaSweep()
+        }
+    }
+
+    private fun startPanoramaSweep() {
+        if (_uiState.value.isProcessing || _uiState.value.isRecordingVideo || _uiState.value.isRecordingTimelapse) return
+        panoramaStitcher.reset()
+        _uiState.update {
+            it.copy(
+                panoramaState = PanoramaCaptureState(
+                    isActive = true,
+                    frameCount = 0,
+                    maxFrames = 10,
+                    accumulatedYawDeg = 0f,
+                    sweepDirection = 0,
+                    levelOk = true,
+                    statusText = "Hold & pan slowly left or right"
+                )
+            )
+        }
+        panoramaJob?.cancel()
+        panoramaJob = viewModelScope.launch(Dispatchers.Default) {
+            while (isActive && _uiState.value.panoramaState.isActive && !panoramaStitcher.isFull) {
+                val frame = cameraController.captureSingleFastBurstFrame(maxDecodeDimension = 1600)
+                if (frame != null) {
+                    val added = panoramaStitcher.addFrame(frame)
+                    if (!added && !frame.isRecycled) {
+                        frame.recycle()
+                    }
+                    val cnt = panoramaStitcher.frameCount
+                    val yaw = panoramaStitcher.accumulatedYawDeg
+                    val dir = panoramaStitcher.direction
+                    val dirHint = when {
+                        cnt == 0 -> "Hold & pan slowly left or right"
+                        dir > 0 -> "Panning right (${String.format("%.0f°", yaw)}) · Tap Shutter to finish"
+                        dir < 0 -> "Panning left (${String.format("%.0f°", yaw)}) · Tap Shutter to finish"
+                        else -> "Keep panning smoothly..."
+                    }
+                    _uiState.update {
+                        it.copy(
+                            panoramaState = PanoramaCaptureState(
+                                isActive = true,
+                                frameCount = cnt,
+                                maxFrames = 10,
+                                accumulatedYawDeg = yaw,
+                                sweepDirection = dir,
+                                levelOk = true,
+                                statusText = dirHint
+                            )
+                        )
+                    }
+                }
+                delay(280L)
+            }
+            if (_uiState.value.panoramaState.isActive && panoramaStitcher.frameCount >= 2) {
+                finishPanoramaSweep()
+            }
+        }
+    }
+
+    fun finishPanoramaSweep() {
+        panoramaJob?.cancel()
+        panoramaJob = null
+        val cnt = panoramaStitcher.frameCount
+        _uiState.update { it.copy(panoramaState = PanoramaCaptureState(isActive = false)) }
+        if (cnt < 2) {
+            panoramaStitcher.reset()
+            showToast("Pan across at least 2 frames to stitch panorama")
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingTitle = "Stitching Panorama ($cnt strips)...",
+                    processingSubtitle = "Aligning & feather-blending horizontal frames",
+                    processingProgress = 0.45f
+                )
+            }
+            try {
+                val stitched = panoramaStitcher.stitchPanoramaBitmap(maxOutputWidth = 4600)
+                panoramaStitcher.reset()
+                if (stitched != null) {
+                    _uiState.update {
+                        it.copy(
+                            processingTitle = "Applying ${_uiState.value.colorProfile.label}...",
+                            processingProgress = 0.85f
+                        )
+                    }
+                    val graded = applyColorProfile(stitched, _uiState.value.colorProfile)
+                    val uri = mediaExport.saveBitmap(
+                        bitmap = graded,
+                        format = _uiState.value.outputFormat,
+                        prefix = "LUMINA_PANO_${cnt}F",
+                        exifDescription = "Panorama ($cnt horizontal strips)",
+                        gpsLocation = resolveCurrentGpsLocationIfEnabled()
+                    )
+                    if (graded !== stitched) graded.recycle()
+                    stitched.recycle()
+                    finishCapture(uri, "Saved Panorama (${cnt} strips)!")
+                } else {
+                    finishCapture(null, "Panorama stitching failed")
+                }
+            } catch (e: Exception) {
+                panoramaStitcher.reset()
+                finishCapture(null, "Panorama error: ${e.message}")
             }
         }
     }

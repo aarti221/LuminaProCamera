@@ -218,11 +218,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -1011,6 +1007,15 @@ fun CameraScreen(
                             onClick = { viewModel.cycleDualCamLayout() }
                         )
                         PillToggle(
+                            label = if (state.panoramaState.isActive) "PANO ${state.panoramaState.frameCount}/${state.panoramaState.maxFrames}" else "PANORAMA",
+                            active = state.panoramaState.isActive,
+                            accent = CyanPeak,
+                            onClick = {
+                                viewModel.closeTopToolsDrawer()
+                                viewModel.togglePanoramaCapture()
+                            }
+                        )
+                        PillToggle(
                             label = if (state.gpsGeoTagEnabled) "GPS ON" else "GPS TAG",
                             active = state.gpsGeoTagEnabled,
                             accent = MintOptimal,
@@ -1318,6 +1323,65 @@ fun CameraScreen(
                         color = LeicaRed,
                         trackColor = Color.White.copy(alpha = 0.15f)
                     )
+                }
+            }
+        }
+
+        if (state.panoramaState.isActive) {
+            val ps = state.panoramaState
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(GlassDark)
+                    .border(1.dp, CyanPeak.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                    .padding(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "PANORAMA · ${ps.frameCount}/${ps.maxFrames} STRIPS",
+                        color = CyanPeak,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                        text = String.format("%.0f°", ps.accumulatedYawDeg),
+                        color = AppleGold,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { (ps.frameCount.toFloat() / ps.maxFrames.toFloat()).coerceIn(0.05f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                    color = CyanPeak,
+                    trackColor = Color.White.copy(alpha = 0.14f)
+                )
+                Text(
+                    text = ps.statusText,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                if (ps.frameCount >= 2) {
+                    Button(
+                        onClick = { viewModel.finishPanoramaSweep() },
+                        colors = ButtonDefaults.buttonColors(containerColor = MintOptimal, contentColor = Color.Black),
+                        modifier = Modifier.height(34.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                    ) {
+                        Text("Stitch Now", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    }
                 }
             }
         }
