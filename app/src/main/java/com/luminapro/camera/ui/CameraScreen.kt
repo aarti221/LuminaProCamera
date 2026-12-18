@@ -98,7 +98,11 @@ fun CameraScreen(
         gpuViewRef?.setAnalysisEnabled(needsAiFrames)
     }
 
-    DisposableEffect(lifecycleOwner, gpuViewRef) {
+    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
+    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
+    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
+    // Reading the delegated state inside the callbacks already yields the latest view.
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> gpuViewRef?.onResume()
