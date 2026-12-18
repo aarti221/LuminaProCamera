@@ -941,7 +941,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         _uiState.update { it.copy(burstCaptureCount = count) }
                         val graded = applyColorProfile(bmp, _uiState.value.colorProfile)
                         val saved = mediaExport.saveBitmap(
-                            bitmap = finalStar,
+                            bitmap = graded,
                             format = OutputFormat.JPEG,
                             prefix = String.format("LUMINA_BURST_G%s_%02d", burstGroupId, count)
                         )
@@ -3461,7 +3461,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 if (finalStar !== gradedStar && gradedStar !== outBmp) gradedStar.recycle()
                 val actualElapsed = ((System.currentTimeMillis() - startMs) / 1000L).toInt().coerceAtLeast(1)
                 val uri = mediaExport.saveBitmap(
-                    bitmap = graded,
+                    bitmap = finalStar,
                     format = initialState.outputFormat,
                     prefix = "LUMINA_STAR_${stackedFrames}F_${actualElapsed}S",
                     exifDescription = "Night Star Shot (${actualElapsed}s timer, $stackedFrames stacked frames, align=$alignStars)",
