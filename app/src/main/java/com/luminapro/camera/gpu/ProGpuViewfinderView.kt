@@ -36,7 +36,11 @@ class ProGpuViewfinderView(context: Context) : GLSurfaceView(context) {
         preserveEGLContextOnPause = true
         renderer = ProGpuCameraRenderer(this)
         setRenderer(renderer)
-        renderMode = RENDERMODE_WHEN_DIRTY
+        // Keep the renderer alive while the camera is open. SurfaceTexture callbacks can
+        // race with camera startup on some OEMs; continuous rendering lets us latch the
+        // first producer buffer as soon as it exists and prevents a permanently black
+        // viewfinder when the first onFrameAvailable callback is missed.
+        renderMode = RENDERMODE_CONTINUOUSLY
     }
 
     fun updatePreviewConfig(config: GpuPreviewConfig) {
@@ -294,6 +298,31 @@ void main() {
 }
 """
 
+        // Minimal external-texture fallback. If the feature-rich shader fails to compile/link on
+        // an OEM GPU, the camera preview must still be visible instead of leaving a black viewfinder.
+        private const val FALLBACK_VERTEX_SHADER_ES3 = """#version 300 es
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+uniform mat4 uMvpMatrix;
+uniform mat4 uStMatrix;
+out vec2 vTexCoord;
+void main() {
+    gl_Position = uMvpMatrix * vec4(aPosition, 0.0, 1.0);
+    vTexCoord = (uStMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+}
+"""
+
+        private const val FALLBACK_FRAGMENT_SHADER_ES3 = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES uCameraTex;
+in vec2 vTexCoord;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(uCameraTex, vTexCoord);
+}
+"""
+
         // ESSL 1.00 Compatibility Fallback (for GPUs lacking GL_OES_EGL_image_external_essl3)
         private const val VERTEX_SHADER_ES2 = """
 attribute vec2 aPosition;
@@ -488,7 +517,11 @@ void main() {
 
         program = buildProgram(VERTEX_SHADER_ES3, FRAGMENT_SHADER_ES3)
         if (program == 0) {
-            Log.w(TAG, "ES3 external shader failed, falling back to ESSL 1.00")
+            Log.w(TAG, "Feature-rich ES3 external shader failed; trying minimal camera-texture shader")
+            program = buildProgram(FALLBACK_VERTEX_SHADER_ES3, FALLBACK_FRAGMENT_SHADER_ES3)
+        }
+        if (program == 0) {
+            Log.w(TAG, "Minimal ES3 external shader failed, falling back to ESSL 1.00")
             program = buildProgram(VERTEX_SHADER_ES2, FRAGMENT_SHADER_ES2)
         }
 
@@ -516,6 +549,9 @@ void main() {
             uPipTexLoc = GLES30.glGetUniformLocation(program, "uPipTex")
             uPipStMatrixLoc = GLES30.glGetUniformLocation(program, "uPipStMatrix")
             uDualCamLayoutLoc = GLES30.glGetUniformLocation(program, "uDualCamLayout")
+            Log.i(TAG, "Viewfinder GL program ready: $program")
+        } else {
+            Log.e(TAG, "No usable viewfinder shader program could be created")
         }
 
         val texIds = IntArray(1)
@@ -552,7 +588,10 @@ void main() {
             glView.requestRender()
         }
         surfaceTexture = st
+        // Ask for an initial frame even if the first producer callback races with renderer setup.
+        synchronized(this) { frameAvailable = true }
         mainHandler.post { onSurfaceTextureReady?.invoke(st) }
+        glView.requestRender()
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -564,18 +603,16 @@ void main() {
 
     override fun onDrawFrame(gl: GL10?) {
         val st = surfaceTexture ?: return
-        val shouldLatch = synchronized(this) {
-            val avail = frameAvailable
-            frameAvailable = false
-            avail
-        }
-        if (shouldLatch) {
-            try {
-                st.updateTexImage()
-                st.getTransformMatrix(stMatrix)
-            } catch (_: Exception) {
-                return
-            }
+        // updateTexImage() is safe to attempt continuously. If the producer has not
+        // submitted a buffer yet it throws; once Camera2 submits one, the next frame
+        // immediately latches it. This is more reliable than depending exclusively on
+        // SurfaceTexture's first callback on OEM camera stacks.
+        synchronized(this) { frameAvailable = false }
+        try {
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
+        } catch (_: RuntimeException) {
+            // No camera buffer yet; keep drawing the cleared frame until one arrives.
         }
         val shouldLatchPip = synchronized(this) {
             val pAvail = pipFrameAvailable
