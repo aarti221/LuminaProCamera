@@ -37,6 +37,7 @@ import android.util.Size
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
 import com.luminapro.camera.model.AudioCaptureConfig
+import com.luminapro.camera.model.DslrAfGrid
 import com.luminapro.camera.model.CameraLensOption
 import com.luminapro.camera.model.ExposurePriorityMode
 import com.luminapro.camera.model.FlashSetting
@@ -139,6 +140,8 @@ class ProCamera2Controller(private val context: Context) {
 
     // Part 1: Hardware AF/AE Lock & Exposure Swipe State
     private var currentAfRegion: MeteringRectangle? = null
+    // Multi-point AF: keep the individual hardware metering regions instead of collapsing them into one box.
+    private var currentAfRegions: Array<MeteringRectangle>? = null
     private var currentEvIndex: Int = 0
     private var isAeAfLocked: Boolean = false
     private var isSpotAfActive: Boolean = false
@@ -871,7 +874,27 @@ class ProCamera2Controller(private val context: Context) {
         val builder = previewBuilder ?: return true
 
         val boxFraction = max(subjectUnionNormBox.width(), subjectUnionNormBox.height()).coerceIn(0.14f, 0.36f)
-        val region = mapNormalizedPointToSensorRect(
+        val chars = currentCharacteristics ?: return true
+        val maxAfRegions = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0).coerceAtMost(9)
+        val maxAeRegions = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0).coerceAtMost(9)
+
+        // Build the real 9-point AF array. Camera2 may expose fewer than 9 hardware
+        // regions, so gracefully use the maximum the device actually supports.
+        val pointRegions = DslrAfGrid.POINTS.mapNotNull { point ->
+            mapNormalizedPointToSensorRect(point.normX, point.normY, boxFraction = 0.075f)
+        }
+        val afRegions = if (maxAfRegions > 1) {
+            pointRegions.take(maxAfRegions).toTypedArray()
+        } else {
+            val center = mapNormalizedPointToSensorRect(
+                subjectUnionNormBox.centerX(), subjectUnionNormBox.centerY(),
+                boxFraction = boxFraction
+            ) ?: return true
+            arrayOf(center)
+        }
+
+        // Keep AE centered on the detected subject union; AE and AF don't need identical regions.
+        val aeRegion = mapNormalizedPointToSensorRect(
             subjectUnionNormBox.centerX(),
             subjectUnionNormBox.centerY(),
             boxFraction = boxFraction
@@ -883,9 +906,16 @@ class ProCamera2Controller(private val context: Context) {
         handler.post {
             cancelFocusTimers()
             isSpotAfActive = true
-            currentAfRegion = region
+            currentAfRegion = afRegions.firstOrNull()
+            currentAfRegions = afRegions
             try {
                 applyActiveControlsToBuilder(builder, isVideo = false)
+                if (maxAfRegions > 0) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, afRegions)
+                }
+                if (maxAeRegions > 0) {
+                    builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(aeRegion))
+                }
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                 session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
 
@@ -899,7 +929,7 @@ class ProCamera2Controller(private val context: Context) {
             }
         }
 
-        val locked = withTimeoutOrNull(timeoutMs) { lockDeferred.await() }
+        val locked = withTimeoutOrNull(timeoutMs.coerceAtLeast(1000L)) { lockDeferred.await() }
         if (multiPointAfLockDeferred === lockDeferred) {
             multiPointAfLockDeferred = null
         }
@@ -1063,6 +1093,7 @@ class ProCamera2Controller(private val context: Context) {
 
     private fun resetFocusLockStateInternal() {
         currentAfRegion = null
+        currentAfRegions = null
         currentEvIndex = 0
         isAeAfLocked = false
         isSpotAfActive = false
@@ -1240,7 +1271,11 @@ class ProCamera2Controller(private val context: Context) {
         }
 
         val region = currentAfRegion
-        if (region != null) {
+        val regions = currentAfRegions
+        if (regions != null && regions.isNotEmpty()) {
+            if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, regions.take(maxAf).toTypedArray())
+            if (maxAe > 0 && region != null) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+        } else if (region != null) {
             if (maxAf > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
             if (maxAe > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
         } else if (activeArray != null) {
