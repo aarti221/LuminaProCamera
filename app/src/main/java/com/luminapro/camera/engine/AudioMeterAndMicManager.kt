@@ -206,7 +206,18 @@ class AudioMeterAndMicManager(private val context: Context) {
 
     fun stopPreviewMetering() {
         isMonitoring = false
+        // Force the blocking AudioRecord.read() to return so the mic is actually
+        // released before a following MediaRecorder claims it (recording start).
+        try {
+            audioRecord?.stop()
+        } catch (_: Exception) {
+        }
         monitorThread?.interrupt()
+        try {
+            monitorThread?.join(600L)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         monitorThread = null
     }
 
