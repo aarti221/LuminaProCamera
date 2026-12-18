@@ -20,6 +20,11 @@ import com.luminapro.camera.gpu.CubeLutData
 import com.luminapro.camera.gpu.CubeLutManager
 import com.luminapro.camera.model.*
 import com.luminapro.camera.nativebridge.NativeImageEngine
+import android.media.AudioManager
+import android.media.ToneGenerator
+import com.luminapro.camera.storage.CameraPreferencesManager
+import com.luminapro.camera.storage.FilmBorderMetadata
+import com.luminapro.camera.storage.FilmBorderRenderer
 import com.luminapro.camera.storage.MediaExportManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,6 +51,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     val aiAnalyzer = AiVisionAnalyzer()
     val cubeLutManager = CubeLutManager(application)
     val audioMeterManager = AudioMeterAndMicManager(application)
+    val prefsManager = CameraPreferencesManager(application)
 
     private val _activeCustomLutData = MutableStateFlow<CubeLutData?>(null)
     val activeCustomLutData: StateFlow<CubeLutData?> = _activeCustomLutData.asStateFlow()
@@ -62,6 +68,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var lastAutoCaptureTimeMs: Long = 0L
     private var recordingTimerJob: Job? = null
     private var recordingVuJob: Job? = null
+    private var timelapseTimerJob: Job? = null
+    private var selfTimerJob: Job? = null
     private var focusFadeJob: Job? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
     private var onPreviewGeometryReady: ((Size, Int) -> Unit)? = null
@@ -69,8 +77,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var evSwipeFloatAccumulator: Float = 0f
 
     init {
+        // Part 13: Restore persistent camera settings & C1/C2/C3 presets immediately!
+        _uiState.update { base ->
+            prefsManager.applyPersistentState(base).copy(
+                customPresets = prefsManager.listPresetSummaries()
+            )
+        }
         refreshGallery()
-        refreshCustomLuts()
+        refreshCustomLuts(restoreSavedSelection = true)
         refreshMicrophones()
         cameraController.onLiveTelemetry = { telemetry ->
             _uiState.update { s ->
@@ -161,6 +175,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             stopAudioPreviewMeter()
         }
+        persistSettingsNow()
     }
 
     fun cycleOutputFormat() {
@@ -172,12 +187,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             OutputFormat.RAW_PLUS_JPEG -> OutputFormat.JPEG
         }
         _uiState.update { it.copy(outputFormat = next) }
+        persistSettingsNow()
         showToast("Format: ${next.label}")
     }
 
     fun toggleVolumeButtonShutter() {
         val next = !_uiState.value.volumeButtonShutterEnabled
         _uiState.update { it.copy(volumeButtonShutterEnabled = next) }
+        persistSettingsNow()
         showToast(if (next) "Volume Button Shutter ON" else "Volume Button Shutter OFF")
     }
 
@@ -189,6 +206,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setColorProfile(profile: ColorProfile) {
         _uiState.update { it.copy(colorProfile = profile) }
+        persistSettingsNow()
         showToast("Color Profile: ${profile.label}")
     }
 
@@ -231,6 +249,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setNightProfile(profile: NightProfile) {
         _uiState.update { it.copy(nightProfile = profile) }
+        persistSettingsNow()
         showToast("Night Mode: ${profile.label}")
     }
 
@@ -338,6 +357,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             fps = 30
         }
         _uiState.update { it.copy(videoResolution = next, videoFps = fps) }
+        persistSettingsNow()
         showToast("Video: ${next.label} ${fps}fps")
     }
 
@@ -358,6 +378,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         val nextFps = if (wants60) 60 else 30
         _uiState.update { it.copy(videoFps = nextFps) }
+        persistSettingsNow()
         showToast("Video Frame Rate: ${nextFps}fps")
     }
 
@@ -392,6 +413,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleGrid() {
         _uiState.update { it.copy(showGrid = !it.showGrid) }
+        persistSettingsNow()
     }
 
     // =========================================================================
@@ -425,15 +447,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showToast(if (next) "IRE False Color Scope ON" else "False Color Scope OFF")
     }
 
-    fun refreshCustomLuts() {
+    fun refreshCustomLuts(restoreSavedSelection: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             val luts = cubeLutManager.listSavedLuts()
+            val savedId = if (restoreSavedSelection) prefsManager.getSavedCustomLutId() else null
+            val targetItem = _uiState.value.activeCustomLut?.let { act -> luts.firstOrNull { it.id == act.id } }
+                ?: savedId?.let { id -> luts.firstOrNull { it.id == id } }
+
+            if (targetItem != null && _activeCustomLutData.value?.id != targetItem.id) {
+                _activeCustomLutData.value = cubeLutManager.loadLutData(targetItem)
+            } else if (targetItem == null) {
+                _activeCustomLutData.value = null
+            }
+
             _uiState.update { s ->
-                val stillExists = s.activeCustomLut?.let { act -> luts.firstOrNull { it.id == act.id } }
-                if (stillExists == null && s.activeCustomLut != null) {
-                    _activeCustomLutData.value = null
-                }
-                s.copy(customLuts = luts, activeCustomLut = stillExists)
+                s.copy(customLuts = luts, activeCustomLut = targetItem)
             }
         }
     }
@@ -487,6 +515,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setCustomLutStrength(strength: Float) {
         _uiState.update { it.copy(customLutStrength = strength.coerceIn(0f, 1f)) }
+        persistSettingsNow()
     }
 
     fun deleteCustomLut(item: CustomLutItem) {
@@ -528,13 +557,202 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopAudioPreviewMeter() {
+        selfTimerJob?.cancel()
+        timelapseTimerJob?.cancel()
+        persistSettingsNow()
         audioMeterManager.stopPreviewMetering()
         _uiState.update { it.copy(audioMeter = AudioMeterState()) }
+    }
+
+    // =========================================================================
+    // PART 13: PERSISTENT SETTINGS + C1/C2/C3 PRESETS + SELF-TIMER + 4K TIMELAPSE + FILM BORDER
+    // =========================================================================
+    private fun persistSettingsNow() {
+        prefsManager.savePersistentState(_uiState.value)
+    }
+
+    fun cycleSelfTimer() {
+        val entries = SelfTimerOption.entries
+        val next = entries[(_uiState.value.selfTimer.ordinal + 1) % entries.size]
+        _uiState.update { it.copy(selfTimer = next) }
+        persistSettingsNow()
+        showToast(if (next == SelfTimerOption.OFF) "Self-Timer OFF" else "Self-Timer: ${next.label}")
+    }
+
+    fun cancelSelfTimer() {
+        selfTimerJob?.cancel()
+        selfTimerJob = null
+        _uiState.update { it.copy(countdownRemainingSec = 0, countdownTotalSec = 0) }
+        showToast("Timer Cancelled")
+    }
+
+    fun setTimelapseInterval(interval: TimelapseInterval) {
+        _uiState.update { it.copy(timelapseInterval = interval) }
+        persistSettingsNow()
+        showToast("Timelapse Interval: ${interval.label}")
+    }
+
+    fun cycleFilmBorderStyle() {
+        val entries = FilmBorderStyle.entries
+        val next = entries[(_uiState.value.filmBorderStyle.ordinal + 1) % entries.size]
+        _uiState.update { it.copy(filmBorderStyle = next) }
+        persistSettingsNow()
+        showToast("Film Border: ${next.label}")
+    }
+
+    fun saveCustomPreset(slot: Int) {
+        val payload = prefsManager.savePresetSlot(slot, _uiState.value)
+        _uiState.update {
+            it.copy(
+                activePresetSlot = slot,
+                customPresets = prefsManager.listPresetSummaries()
+            )
+        }
+        showToast("Saved C$slot: ${payload.mode.label} • ${payload.colorProfile.label}")
+    }
+
+    fun recallCustomPreset(slot: Int) {
+        val preset = prefsManager.loadPresetSlot(slot)
+        val matchedLut = preset.customLutId?.let { id -> _uiState.value.customLuts.firstOrNull { it.id == id } }
+
+        _uiState.update { s ->
+            s.copy(
+                activePresetSlot = slot,
+                mode = preset.mode,
+                showProDrawer = (preset.mode == CaptureMode.PRO),
+                outputFormat = preset.outputFormat,
+                colorProfile = preset.colorProfile,
+                activeCustomLut = matchedLut,
+                customLutStrength = preset.customLutStrength,
+                hudStyle = preset.hudStyle,
+                manualParams = preset.manualParams,
+                portraitFStop = preset.portraitFStop,
+                portraitBokehStyle = preset.portraitBokehStyle,
+                videoResolution = preset.videoResolution,
+                videoFps = preset.videoFps,
+                videoDynamicRange = preset.videoDynamicRange,
+                videoBitrateMbps = preset.videoBitrateMbps,
+                focusPeakingEnabled = preset.focusPeakingEnabled,
+                zebrasEnabled = preset.zebrasEnabled,
+                falseColorEnabled = preset.falseColorEnabled,
+                filmBorderStyle = preset.filmBorderStyle,
+                nightProfile = preset.nightProfile,
+                hdrBracketingEnabled = preset.hdrBracketingEnabled,
+                ultraHdrEnabled = preset.ultraHdrEnabled,
+                focusExposure = s.focusExposure.copy(evIndex = preset.manualParams.evCompensation)
+            )
+        }
+
+        if (matchedLut != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                _activeCustomLutData.value = cubeLutManager.loadLutData(matchedLut)
+            }
+        } else {
+            _activeCustomLutData.value = null
+        }
+
+        val logActive = (preset.mode == CaptureMode.CINEMATIC_VIDEO && preset.videoDynamicRange == VideoDynamicRange.LOG)
+        val llbActive = (preset.mode == CaptureMode.NIGHT && _uiState.value.lowLightBoostEnabled)
+        cameraController.updateControls(
+            manualParams = preset.manualParams,
+            logToneCurve = logActive,
+            lowLightBoostEnabled = llbActive
+        )
+        if (preset.mode == CaptureMode.CINEMATIC_VIDEO) {
+            refreshMicrophones()
+            startAudioPreviewMeter()
+        } else {
+            stopAudioPreviewMeter()
+        }
+        persistSettingsNow()
+        showToast("Recalled ${preset.title} (${preset.colorProfile.label})")
+    }
+
+    private fun playTimerBeep(finalBeep: Boolean) {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_SYSTEM, 70)
+            tg.startTone(
+                if (finalBeep) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_BEEP,
+                if (finalBeep) 130 else 75
+            )
+            viewModelScope.launch {
+                delay(180L)
+                try { tg.release() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun toggleTimelapseRecording() {
+        val state = _uiState.value
+        if (!state.isRecordingTimelapse) {
+            audioMeterManager.stopPreviewMetering()
+            val file = mediaExport.createVideoOutputFile(prefix = "LUMINA_TL")
+            val started = cameraController.startTimelapseRecording(
+                outputFile = file,
+                intervalSeconds = state.timelapseInterval.seconds,
+                resolution = state.videoResolution,
+                bitrateMbps = state.videoBitrateMbps.coerceAtMost(120),
+                onError = { showToast(it) }
+            )
+            if (started) {
+                val intervalSec = state.timelapseInterval.seconds
+                val startMs = System.currentTimeMillis()
+                _uiState.update {
+                    it.copy(
+                        isRecordingTimelapse = true,
+                        timelapseElapsedSec = 0,
+                        timelapseFramesCaptured = 1
+                    )
+                }
+                timelapseTimerJob?.cancel()
+                timelapseTimerJob = viewModelScope.launch {
+                    while (isActive) {
+                        delay(250L)
+                        val elapsedSecFloat = (System.currentTimeMillis() - startMs) / 1000f
+                        val frames = (elapsedSecFloat / intervalSec).toInt().coerceAtLeast(1)
+                        _uiState.update {
+                            it.copy(
+                                timelapseElapsedSec = elapsedSecFloat.toInt(),
+                                timelapseFramesCaptured = frames
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            timelapseTimerJob?.cancel()
+            val capturedFrames = state.timelapseFramesCaptured
+            val file = cameraController.stopVideoRecording { showToast(it) }
+            _uiState.update {
+                it.copy(
+                    isRecordingTimelapse = false,
+                    timelapseElapsedSec = 0,
+                    timelapseFramesCaptured = 0
+                )
+            }
+            if (file != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    val uri = mediaExport.publishVideoToMediaStore(file)
+                    val outSec = capturedFrames / 30f
+                    finishCapture(
+                        uri,
+                        String.format(
+                            "Saved %s Timelapse (%d frames → %.1fs @ 30fps)",
+                            state.videoResolution.label,
+                            capturedFrames,
+                            outSec
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun toggleHistogram() {
         val next = !_uiState.value.showHistogram
         _uiState.update { it.copy(showHistogram = next) }
+        persistSettingsNow()
     }
 
     fun toggleLogToRec709Assist() {
@@ -604,6 +822,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
         }
+        persistSettingsNow()
         showToast("HUD: ${next.fullLabel}")
     }
 
@@ -646,6 +865,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         }
+        persistSettingsNow()
         showToast(if (next) "DSLR 9-Point Multi-AF ON" else "DSLR 9-Point Multi-AF OFF")
     }
 
@@ -939,8 +1159,51 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         if (state.isProcessing || isDslrFocusingNow) return
 
+        // If countdown is already running, tapping shutter cancels it immediately!
+        if (state.countdownRemainingSec > 0) {
+            cancelSelfTimer()
+            return
+        }
+
+        // Stopping active Video or Timelapse recording never waits for a self-timer!
+        if (state.isRecordingVideo) {
+            toggleVideoRecording()
+            return
+        }
+        if (state.isRecordingTimelapse) {
+            toggleTimelapseRecording()
+            return
+        }
+
+        // Part 13: Self-Timer (3s / 5s / 10s) countdown before capture or recording start
+        if (state.selfTimer != SelfTimerOption.OFF) {
+            val total = state.selfTimer.seconds
+            selfTimerJob?.cancel()
+            selfTimerJob = viewModelScope.launch {
+                for (rem in total downTo 1) {
+                    _uiState.update { it.copy(countdownRemainingSec = rem, countdownTotalSec = total) }
+                    playTimerBeep(finalBeep = (rem == 1))
+                    delay(1000L)
+                }
+                _uiState.update { it.copy(countdownRemainingSec = 0, countdownTotalSec = 0) }
+                executeShutterActionNow()
+            }
+            return
+        }
+
+        executeShutterActionNow()
+    }
+
+    private fun executeShutterActionNow() {
+        val state = _uiState.value
+        if (state.isProcessing || isDslrFocusingNow) return
+
         if (state.mode == CaptureMode.CINEMATIC_VIDEO) {
             toggleVideoRecording()
+            return
+        }
+        if (state.mode == CaptureMode.TIMELAPSE) {
+            toggleTimelapseRecording()
             return
         }
 
@@ -1001,6 +1264,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             CaptureMode.PORTRAIT_8F -> runPortrait8FrameCapture()
             CaptureMode.PHOTO, CaptureMode.PRO -> runSingleOrRawCapture()
             CaptureMode.CINEMATIC_VIDEO -> toggleVideoRecording()
+            CaptureMode.TIMELAPSE -> toggleTimelapseRecording()
         }
     }
 
@@ -1862,7 +2126,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val customStrength = _uiState.value.customLutStrength
         val applyBuiltIn = (profile != ColorProfile.APPLE_NATURAL)
         val applyCustom = (customLut != null && customStrength > 0.01f)
-        if (!applyBuiltIn && !applyCustom) return src
+        val applyBorder = (_uiState.value.filmBorderStyle != FilmBorderStyle.OFF)
+        if (!applyBuiltIn && !applyCustom && !applyBorder) return src
 
         var stage = src
         if (applyBuiltIn) {
@@ -1895,6 +2160,32 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             )
             if (stage !== src) stage.recycle()
             stage = lutDst
+        }
+        val borderStyle = _uiState.value.filmBorderStyle
+        if (borderStyle != FilmBorderStyle.OFF) {
+            val st = _uiState.value
+            val fe = st.focusExposure
+            val focal = fe.activeFocalLength35mm ?: st.capabilities.activeLensFocal35mm
+            val ap = if (st.mode == CaptureMode.PORTRAIT_8F) String.format("f/%.1f", st.portraitFStop) else "f/1.8"
+            val expStr = fe.liveExposureNs?.let { ns ->
+                if (ns >= 450_000_000L) String.format("%.1fs", ns / 1_000_000_000.0)
+                else "1/${(1_000_000_000.0 / ns.coerceAtLeast(1L)).toInt().coerceAtLeast(1)}s"
+            } ?: "1/125s"
+            val isoStr = "ISO ${fe.liveIso ?: st.manualParams.iso}"
+            val profName = st.activeCustomLut?.name ?: profile.label
+            val bordered = FilmBorderRenderer.applyBorder(
+                source = stage,
+                style = borderStyle,
+                meta = FilmBorderMetadata(
+                    focalLength35mm = focal,
+                    apertureLabel = ap,
+                    shutterLabel = expStr,
+                    isoLabel = isoStr,
+                    profileLabel = profName
+                )
+            )
+            if (stage !== src) stage.recycle()
+            stage = bordered
         }
         return stage
     }

@@ -59,6 +59,8 @@ import com.luminapro.camera.gpu.VideoPlaybackState
 import com.luminapro.camera.model.*
 import com.luminapro.camera.ai.GalleryPersonDetectionResult
 import com.luminapro.camera.nativebridge.NativeImageEngine
+import com.luminapro.camera.storage.FilmBorderMetadata
+import com.luminapro.camera.storage.FilmBorderRenderer
 import com.luminapro.camera.storage.PortraitSidecarData
 import com.luminapro.camera.ui.theme.*
 import kotlinx.coroutines.Dispatchers
@@ -265,19 +267,30 @@ private fun GalleryThumbnailTile(
                     fontWeight = FontWeight.Bold
                 )
             }
-            if (item.displayName.contains("GRADED") || item.displayName.contains("CINE")) {
+            if (item.displayName.contains("GRADED") || item.displayName.contains("CINE") || item.displayName.contains("LUMINA_TL")) {
                 val isGradedClip = item.displayName.contains("GRADED")
+                val isTlClip = item.displayName.contains("LUMINA_TL")
+                val bgCol = when {
+                    isGradedClip -> MintOptimal.copy(alpha = 0.9f)
+                    isTlClip -> CyanPeak.copy(alpha = 0.92f)
+                    else -> LeicaRed.copy(alpha = 0.85f)
+                }
+                val badgeTxt = when {
+                    isGradedClip -> "GRADED"
+                    isTlClip -> "TIMELAPSE"
+                    else -> "CINE"
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(4.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (isGradedClip) MintOptimal.copy(alpha = 0.9f) else LeicaRed.copy(alpha = 0.85f))
+                        .background(bgCol)
                         .padding(horizontal = 5.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = if (isGradedClip) "GRADED" else "CINE",
-                        color = if (isGradedClip) Color.Black else Color.White,
+                        text = badgeTxt,
+                        color = if (isGradedClip || isTlClip) Color.Black else Color.White,
                         fontSize = 8.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -406,11 +419,7 @@ fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -978,6 +987,7 @@ fun ColorGradingEditorScreen(
     }
     var showOriginal by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
+    var editorBorderStyle by remember(item.uri) { mutableStateOf(FilmBorderStyle.OFF) }
 
     // Part 8: Dual-Tab Studio Switcher (Color Grade vs Gallery Portrait Studio)
     var activeTab by remember(item.uri) { mutableStateOf(GalleryEditorTab.COLOR) }
@@ -1102,7 +1112,8 @@ fun ColorGradingEditorScreen(
         portraitFocusDepth,
         portraitBokehStyle,
         params,
-        selectedPhotoLutData
+        selectedPhotoLutData,
+        editorBorderStyle
     ) {
         val baseSrc = originalBitmap ?: return@LaunchedEffect
         val sidecar = portraitSidecar
@@ -1176,11 +1187,27 @@ fun ColorGradingEditorScreen(
                 lutOut
             } else dst
 
-            if (!useManualMask && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && baseSrc.hasGainmap()) {
-                finalPreviewDst.gainmap = baseSrc.gainmap
+            val withBorderPreview = if (editorBorderStyle != FilmBorderStyle.OFF) {
+                val bBmp = FilmBorderRenderer.applyBorder(
+                    source = finalPreviewDst,
+                    style = editorBorderStyle,
+                    meta = FilmBorderMetadata(
+                        focalLength35mm = uiState.capabilities.activeLensFocal35mm,
+                        apertureLabel = if (portraitSidecar != null || manualStudioEnabled) String.format("f/%.1f", portraitFStop) else "f/1.8",
+                        shutterLabel = "1/125s",
+                        isoLabel = "ISO 100",
+                        profileLabel = params.profile.label
+                    )
+                )
+                finalPreviewDst.recycle()
+                bBmp
+            } else finalPreviewDst
+
+            if (editorBorderStyle == FilmBorderStyle.OFF && !useManualMask && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && baseSrc.hasGainmap()) {
+                withBorderPreview.gainmap = baseSrc.gainmap
             }
             if (bokehStage !== baseSrc) bokehStage.recycle()
-            finalPreviewDst
+            withBorderPreview
         }
         gradedBitmap = out
     }
@@ -1233,6 +1260,7 @@ fun ColorGradingEditorScreen(
                     }
                     IconButton(onClick = {
                         params = ColorGradeParams()
+                        editorBorderStyle = FilmBorderStyle.OFF
                         manualStudioEnabled = false
                         personDetectionResult = null
                         maskController?.let { c ->
@@ -1348,7 +1376,22 @@ fun ColorGradingEditorScreen(
                                         fullDst.recycle()
                                         lutFull
                                     } else fullDst
-                                    val savedUri = viewModel.mediaExport.saveBitmap(exportFinalBmp, OutputFormat.JPEG, prefix)
+                                    val exportWithBorder = if (editorBorderStyle != FilmBorderStyle.OFF) {
+                                        val bFull = FilmBorderRenderer.applyBorder(
+                                            source = exportFinalBmp,
+                                            style = editorBorderStyle,
+                                            meta = FilmBorderMetadata(
+                                                focalLength35mm = uiState.capabilities.activeLensFocal35mm,
+                                                apertureLabel = if (portraitSidecar != null || manualStudioEnabled) String.format("f/%.1f", portraitFStop) else "f/1.8",
+                                                shutterLabel = "1/125s",
+                                                isoLabel = "ISO 100",
+                                                profileLabel = params.profile.label
+                                            )
+                                        )
+                                        exportFinalBmp.recycle()
+                                        bFull
+                                    } else exportFinalBmp
+                                    val savedUri = viewModel.mediaExport.saveBitmap(exportWithBorder, OutputFormat.JPEG, prefix)
                                     if (savedUri != null && cleanBaseForSidecar != null && builtDepthForSidecar != null) {
                                         viewModel.mediaExport.savePortraitSidecar(
                                             savedPhotoUri = savedUri,
@@ -1362,7 +1405,7 @@ fun ColorGradingEditorScreen(
                                     cleanBaseForSidecar?.let { if (it !== fullBase && !it.isRecycled) it.recycle() }
                                     builtDepthForSidecar?.let { if (!it.isRecycled) it.recycle() }
                                     fullBase.recycle()
-                                    if (!exportFinalBmp.isRecycled) exportFinalBmp.recycle()
+                                    if (!exportWithBorder.isRecycled) exportWithBorder.recycle()
                                     viewModel.refreshGallery()
                                     withContext(Dispatchers.Main) {
                                         viewModel.showToast(
@@ -2031,6 +2074,24 @@ fun ColorGradingEditorScreen(
                     }
                     if (params.customLutId != null) {
                         GradeSlider("3D LUT Mix", params.customLutStrength, 0f..1f) { params = params.copy(customLutStrength = it) }
+                    }
+
+                    // Part 13: Leica / Cine EXIF Film Border Switcher
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("FRAME", color = Color.White.copy(alpha = 0.6f), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        FilmBorderStyle.entries.forEach { st ->
+                            StudioChip(
+                                label = st.label,
+                                active = editorBorderStyle == st,
+                                accent = if (st == FilmBorderStyle.LEICA_WHITE) Color.White else AppleGold
+                            ) {
+                                editorBorderStyle = st
+                            }
+                        }
                     }
 
                     GradeSlider("Exposure", params.exposure, -1.5f..1.5f) { params = params.copy(exposure = it) }

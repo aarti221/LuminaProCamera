@@ -197,11 +197,7 @@ fun CameraScreen(
         }
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -213,6 +209,41 @@ fun CameraScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     viewModel.stopAudioPreviewMeter()
                     gpuViewRef?.onPause()
+                }
+                CaptureMode.TIMELAPSE -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        val speedMult = (30f * state.timelapseInterval.seconds).roundToInt()
+                        Text(
+                            text = "${state.videoResolution.label} TIMELAPSE · ${speedMult}x SPEED (30FPS OUTPUT)",
+                            color = CyanPeak,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PillToggle(
+                                label = state.videoResolution.label,
+                                active = state.videoResolution == VideoResolution.UHD_4K,
+                                accent = AppleGold,
+                                onClick = { viewModel.toggleVideoResolution() }
+                            )
+                            TimelapseInterval.entries.forEach { iv ->
+                                PillToggle(
+                                    label = iv.label,
+                                    active = state.timelapseInterval == iv,
+                                    accent = CyanPeak,
+                                    onClick = { viewModel.setTimelapseInterval(iv) }
+                                )
+                            }
+                        }
+                    }
                 }
                 else -> {}
             }
@@ -390,7 +421,7 @@ fun CameraScreen(
                 // Part 10: DSLR 9-Point Multi-Point Autofocus Array
                 val dslr = state.dslrAf
                 val showDslrArray = dslr.enabled &&
-                    state.mode != CaptureMode.CINEMATIC_VIDEO &&
+                    state.mode != CaptureMode.CINEMATIC_VIDEO && state.mode != CaptureMode.TIMELAPSE &&
                     !fe.isVisible &&
                     !fe.isAeAfLocked &&
                     state.manualParams.manualFocusDistance == null &&
@@ -660,6 +691,44 @@ fun CameraScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (state.isRecordingTimelapse) {
+                        val mins = state.timelapseElapsedSec / 60
+                        val secs = state.timelapseElapsedSec % 60
+                        val outSec = state.timelapseFramesCaptured / 30f
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CyanPeak)
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = String.format("● TL %02d:%02d · %df → %.1fs", mins, secs, state.timelapseFramesCaptured, outSec),
+                                color = Color.Black,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+
+                    if (state.selfTimer != SelfTimerOption.OFF && !state.isRecordingVideo && !state.isRecordingTimelapse) {
+                        PillToggle(
+                            label = "⏱ ${state.selfTimer.label}",
+                            active = true,
+                            accent = AppleGold,
+                            onClick = { viewModel.cycleSelfTimer() }
+                        )
+                    }
+
+                    if (state.filmBorderStyle != FilmBorderStyle.OFF && state.mode != CaptureMode.CINEMATIC_VIDEO && state.mode != CaptureMode.TIMELAPSE) {
+                        PillToggle(
+                            label = "▣ ${state.filmBorderStyle.shortTag}",
+                            active = true,
+                            accent = Color.White,
+                            onClick = { viewModel.cycleFilmBorderStyle() }
+                        )
+                    }
+
                     if (state.isRecordingVideo) {
                         val mins = state.recordingElapsedSec / 60
                         val secs = state.recordingElapsedSec % 60
@@ -958,6 +1027,18 @@ fun CameraScreen(
                             onClick = { viewModel.toggleVolumeButtonShutter() }
                         )
                         PillToggle(
+                            label = "⏱ ${state.selfTimer.label}",
+                            active = state.selfTimer != SelfTimerOption.OFF,
+                            accent = AppleGold,
+                            onClick = { viewModel.cycleSelfTimer() }
+                        )
+                        PillToggle(
+                            label = "▣ ${state.filmBorderStyle.shortTag}",
+                            active = state.filmBorderStyle != FilmBorderStyle.OFF,
+                            accent = Color.White,
+                            onClick = { viewModel.cycleFilmBorderStyle() }
+                        )
+                        PillToggle(
                             label = "▶ INTRO",
                             active = false,
                             accent = AppleGold,
@@ -966,6 +1047,97 @@ fun CameraScreen(
                                 onReplayLaunch()
                             }
                         )
+                    }
+
+                    // Row 3: Part 13 Pro Custom Preset Slots (C1 / C2 / C3) — Tap to Recall, SAVE to Overwrite!
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "CUSTOM PRESETS (C1 / C2 / C3)",
+                            color = MutedText,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                        Text(
+                            text = "TAP RECALL · + SAVE",
+                            color = AppleGold.copy(alpha = 0.8f),
+                            fontSize = 8.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val slots = if (state.customPresets.isNotEmpty()) state.customPresets else listOf(
+                            CustomPresetSummary(1, "C1 Street", "", false),
+                            CustomPresetSummary(2, "C2 Cine 4K", "", false),
+                            CustomPresetSummary(3, "C3 Night", "", false)
+                        )
+                        slots.forEach { preset ->
+                            val isActive = state.activePresetSlot == preset.slot
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isActive) AppleGold.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                    .border(1.dp, if (isActive) AppleGold else SubtleBorder, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            viewModel.recallCustomPreset(preset.slot)
+                                        }
+                                ) {
+                                    Text(
+                                        text = preset.title,
+                                        color = if (isActive) AppleGold else Color.White,
+                                        fontSize = 9.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        maxLines = 1
+                                    )
+                                    if (preset.subtitle.isNotEmpty()) {
+                                        Text(
+                                            text = preset.subtitle,
+                                            color = Color.White.copy(alpha = 0.55f),
+                                            fontSize = 7.5.sp,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(MintOptimal.copy(alpha = 0.22f))
+                                        .border(1.dp, MintOptimal.copy(alpha = 0.7f), CircleShape)
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            viewModel.saveCustomPreset(preset.slot)
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Add,
+                                        contentDescription = "Save to C${preset.slot}",
+                                        tint = MintOptimal,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -999,6 +1171,62 @@ fun CameraScreen(
                             onClick = { viewModel.toggleHistogram() }
                         )
                     }
+                }
+            }
+        }
+
+        // =====================================================================
+        // 2F. PART 13: ANIMATED SELF-TIMER COUNTDOWN OVERLAY (TAP TO CANCEL)
+        // =====================================================================
+        if (state.countdownRemainingSec > 0) {
+            val countScale = remember { Animatable(1.55f) }
+            LaunchedEffect(state.countdownRemainingSec) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                countScale.snapTo(1.55f)
+                countScale.animateTo(
+                    targetValue = 1.0f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                )
+            }
+            val frac = state.countdownRemainingSec.toFloat() / state.countdownTotalSec.coerceAtLeast(1).toFloat()
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(164.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCC06080D))
+                    .border(2.dp, AppleGold.copy(alpha = 0.55f), CircleShape)
+                    .clickable { viewModel.cancelSelfTimer() },
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    progress = { frac.coerceIn(0.05f, 1f) },
+                    color = AppleGold,
+                    trackColor = Color.White.copy(alpha = 0.14f),
+                    strokeWidth = 5.dp,
+                    modifier = Modifier.fillMaxSize().padding(8.dp)
+                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "${state.countdownRemainingSec}",
+                        color = Color.White,
+                        fontSize = 62.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.graphicsLayer {
+                            scaleX = countScale.value
+                            scaleY = countScale.value
+                        }
+                    )
+                    Text(
+                        text = "TAP TO CANCEL",
+                        color = AppleGold,
+                        fontSize = 8.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
@@ -1428,9 +1656,17 @@ fun CameraScreen(
 
                 // Precision Multi-Ring Optical Shutter Button
                 val isVideo = state.mode == CaptureMode.CINEMATIC_VIDEO
+                val isTimelapse = state.mode == CaptureMode.TIMELAPSE
+                val isActivelyRecording = state.isRecordingVideo || state.isRecordingTimelapse
                 val ringColor = when {
                     isVideo || state.mode == CaptureMode.SUPER_RES_8K -> LeicaRed
+                    isTimelapse -> CyanPeak
                     state.mode == CaptureMode.NIGHT -> AppleGold
+                    else -> Color.White
+                }
+                val innerBg = when {
+                    isVideo -> LeicaRed
+                    isTimelapse -> CyanPeak
                     else -> Color.White
                 }
                 Box(
@@ -1439,20 +1675,34 @@ fun CameraScreen(
                         .clip(CircleShape)
                         .border(width = 3.5.dp, color = ringColor, shape = CircleShape)
                         .padding(6.dp)
-                        .clip(if (state.isRecordingVideo) RoundedCornerShape(14.dp) else CircleShape)
-                        .background(if (isVideo) LeicaRed else Color.White)
+                        .clip(if (isActivelyRecording) RoundedCornerShape(14.dp) else CircleShape)
+                        .background(innerBg)
                         .clickable(enabled = !state.isProcessing) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.onShutterPressed()
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    if (state.isRecordingVideo) {
+                    if (isActivelyRecording) {
                         Icon(
                             Icons.Rounded.Stop,
                             contentDescription = "Stop Recording",
-                            tint = Color.White,
+                            tint = if (isTimelapse) Color.Black else Color.White,
                             modifier = Modifier.size(30.dp)
+                        )
+                    } else if (state.countdownRemainingSec > 0) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Cancel Timer",
+                            tint = Color.Black,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    } else if (isTimelapse) {
+                        Icon(
+                            Icons.Rounded.Timelapse,
+                            contentDescription = "Start Timelapse",
+                            tint = Color.Black,
+                            modifier = Modifier.size(28.dp)
                         )
                     } else if (state.mode == CaptureMode.NIGHT) {
                         Icon(

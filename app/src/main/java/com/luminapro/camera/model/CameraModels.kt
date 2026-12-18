@@ -10,8 +10,39 @@ enum class CaptureMode(val label: String) {
     SUPER_RES_8K("SUPER-RES HDR"),
     PORTRAIT_8F("PORTRAIT 8F"),
     CINEMATIC_VIDEO("CINEMATIC"),
+    TIMELAPSE("TIMELAPSE"),
     PRO("PRO")
 }
+
+enum class SelfTimerOption(val seconds: Int, val label: String) {
+    OFF(0, "OFF"),
+    SEC_3(3, "3s"),
+    SEC_5(5, "5s"),
+    SEC_10(10, "10s")
+}
+
+enum class TimelapseInterval(val seconds: Float, val label: String) {
+    HALF_SEC(0.5f, "0.5s"),
+    ONE_SEC(1.0f, "1s"),
+    TWO_SEC(2.0f, "2s"),
+    FIVE_SEC(5.0f, "5s"),
+    TEN_SEC(10.0f, "10s"),
+    THIRTY_SEC(30.0f, "30s")
+}
+
+enum class FilmBorderStyle(val label: String, val shortTag: String) {
+    OFF("Border OFF", "OFF"),
+    LEICA_WHITE("Leica White", "LEICA"),
+    CINE_DARK("Cine Dark", "DARK")
+}
+
+@Immutable
+data class CustomPresetSummary(
+    val slot: Int,
+    val title: String,
+    val subtitle: String,
+    val isUserSaved: Boolean
+)
 
 enum class NightProfile(val label: String, val frameCount: Int, val maxShutterMs: Long) {
     HANDHELD_12F("12F Handheld", 12, 125L),
@@ -399,6 +430,17 @@ data class CameraUiState(
     val availableMics: List<AudioMicOption> = emptyList(),
     val selectedMicId: Int = -1,
     val audioMeter: AudioMeterState = AudioMeterState(),
+    // Part 13: Self-Timer, 4K Timelapse, Leica EXIF Film Border & C1/C2/C3 Custom Presets
+    val selfTimer: SelfTimerOption = SelfTimerOption.OFF,
+    val countdownRemainingSec: Int = 0,
+    val countdownTotalSec: Int = 0,
+    val timelapseInterval: TimelapseInterval = TimelapseInterval.ONE_SEC,
+    val isRecordingTimelapse: Boolean = false,
+    val timelapseElapsedSec: Int = 0,
+    val timelapseFramesCaptured: Int = 0,
+    val filmBorderStyle: FilmBorderStyle = FilmBorderStyle.OFF,
+    val activePresetSlot: Int? = null,
+    val customPresets: List<CustomPresetSummary> = emptyList(),
     val histogram: HistogramData = HistogramData(),
     val manualParams: ProManualParams = ProManualParams(),
     val focusExposure: FocusExposureState = FocusExposureState(),
@@ -432,7 +474,7 @@ data class CameraUiState(
             histogramEnabled = showHistogram,
             liveLutEnabled = liveLutPreviewEnabled,
             nightPreviewBoost = gpuBoost,
-            dslrAfScanEnabled = dslrAf.enabled && mode != CaptureMode.CINEMATIC_VIDEO,
+            dslrAfScanEnabled = dslrAf.enabled && mode != CaptureMode.CINEMATIC_VIDEO && mode != CaptureMode.TIMELAPSE,
             falseColorEnabled = falseColorEnabled,
             customLutStrength = customLutStrength
         )

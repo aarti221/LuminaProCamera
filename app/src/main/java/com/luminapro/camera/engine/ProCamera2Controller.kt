@@ -2263,6 +2263,81 @@ class ProCamera2Controller(private val context: Context) {
         device.createCaptureSession(listOf(previewSurface, recordSurface), stateCallback, handler)
     }
 
+    // =========================================================================
+    // PART 13: REAL 4K / 1080P HARDWARE TIMELAPSE RECORDING ENGINE
+    // Uses MediaRecorder.setCaptureRate(1.0 / intervalSec) + 30fps HEVC playback!
+    // =========================================================================
+    @Suppress("DEPRECATION")
+    fun startTimelapseRecording(
+        outputFile: File,
+        intervalSeconds: Float,
+        resolution: VideoResolution,
+        bitrateMbps: Int,
+        onError: (String) -> Unit
+    ): Boolean {
+        val device = cameraDevice ?: return false
+        val pSurface = previewSurface ?: return false
+        val chars = currentCharacteristics ?: return false
+        val handler = bgHandler ?: return false
+
+        currentLogToneCurve = false
+        currentVideoFile = outputFile
+
+        val chosenSize = chooseVideoSizeForTarget(chars, resolution)
+        activeVideoFpsRange = chooseBestFpsRange(chars, 30)
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val captureFps = (1.0 / intervalSeconds.coerceIn(0.25f, 60f).toDouble())
+
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(context)
+        } else {
+            MediaRecorder()
+        }
+
+        return try {
+            recorder.apply {
+                setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setOutputFile(outputFile.absolutePath)
+                setVideoEncodingBitRate(bitrateMbps.coerceIn(20, 120) * 1_000_000)
+                setVideoFrameRate(30)
+                setCaptureRate(captureFps)
+                setVideoSize(chosenSize.width, chosenSize.height)
+                setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
+                setOrientationHint(sensorOrientation)
+                prepare()
+            }
+            mediaRecorder = recorder
+
+            val recordSurface = recorder.surface
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(pSurface)
+                addTarget(recordSurface)
+            }
+            previewBuilder = builder
+            applyActiveControlsToBuilder(builder, isVideo = true)
+
+            createVideoCaptureSession(
+                device = device,
+                chars = chars,
+                previewSurface = pSurface,
+                recordSurface = recordSurface,
+                useHlg10 = false,
+                builder = builder,
+                recorder = recorder,
+                handler = handler,
+                onError = onError
+            )
+            true
+        } catch (e: Exception) {
+            onError("Timelapse setup failed: ${e.message}")
+            recorder.release()
+            mediaRecorder = null
+            activeVideoFpsRange = null
+            false
+        }
+    }
+
     fun stopVideoRecording(onError: (String) -> Unit): File? {
         val file = currentVideoFile
         try {

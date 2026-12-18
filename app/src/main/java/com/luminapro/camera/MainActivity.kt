@@ -226,6 +226,7 @@ class MainActivity : ComponentActivity() {
                                 // 2. Otherwise requires DOUBLE swipe-back / back-press within 2.0s to exit!
                                 BackHandler(enabled = true) {
                                     when {
+                                        uiState.countdownRemainingSec > 0 -> viewModel.cancelSelfTimer()
                                         uiState.showTopToolsDrawer -> viewModel.closeTopToolsDrawer()
                                         uiState.showProDrawer && uiState.mode != CaptureMode.PRO -> viewModel.closeProDrawer()
                                         uiState.focusExposure.isAeAfLocked -> viewModel.unlockAeAfLock()
