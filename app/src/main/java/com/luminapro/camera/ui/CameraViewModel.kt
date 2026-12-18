@@ -1608,19 +1608,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun resetAllCameraSettingsToDefaults() {
-        val cur = _uiState.value
-        if (cur.isRecordingVideo || cur.isRecordingTimelapse || cur.isProcessing) {
-            showToast("Stop recording/capture before resetting settings")
-            return
-        }
         panoramaJob?.cancel()
         panoramaStitcher.reset()
-        selfTimerJob?.cancel()
-        selfTimerJob = null
-        burstCaptureJob?.cancel()
-        burstCaptureJob = null
-        focusRackJob?.cancel()
-        focusRackJob = null
         prefsManager.resetAllPreferencesToDefaults()
         _activeCustomLutData.value = null
         _uiState.update {
@@ -1632,15 +1621,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 maxRefreshRateHz = it.maxRefreshRateHz
             )
         }
-        // Sync the controller to the reset defaults — otherwise UI shows AUTO/defaults
-        // while the capture session keeps the pre-reset manual params/zoom/flash.
-        cameraController.updateControls(
-            zoomRatio = 1.0f,
-            manualParams = _uiState.value.manualParams,
-            flash = FlashSetting.OFF,
-            logToneCurve = false,
-            lowLightBoostEnabled = false
-        )
         showToast("Reset all camera settings to defaults")
     }
 

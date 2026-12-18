@@ -14,7 +14,6 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
-import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
@@ -1898,6 +1897,13 @@ class ProCamera2Controller(private val context: Context) {
         )
     }
 
+    private fun drainJpegReader(reader: ImageReader) {
+        while (true) {
+            val image = try { reader.acquireNextImage() } catch (_: Exception) { null } ?: break
+            try { image.close() } catch (_: Exception) {}
+        }
+    }
+
     suspend fun captureFrameBurst(
         frameCount: Int,
         disableIspSharpening: Boolean = true,
@@ -1914,20 +1920,11 @@ class ProCamera2Controller(private val context: Context) {
         val bitmaps = mutableListOf<Bitmap>()
 
         for (i in 0 until frameCount) {
+            // A previous timed-out capture can still deliver a JPEG later. Drain it before
+            // installing the listener for this capture so an old frame can never satisfy
+            // the new request.
+            drainJpegReader(reader)
             val frameDeferred = CompletableDeferred<Bitmap?>()
-            val captureError = CompletableDeferred<String?>()
-
-            // Drain any stale JPEG before installing the listener for this request.
-            // Keeping an old ImageReader frame here can make the next shutter appear
-            // to time out even though Camera2 actually delivered the new frame.
-            try {
-                while (true) {
-                    val stale = reader.acquireLatestImage() ?: break
-                    stale.close()
-                }
-            } catch (_: Exception) {
-            }
-
             reader.setOnImageAvailableListener({ r ->
                 val img = try { r.acquireLatestImage() } catch (_: Exception) { null }
                 if (img != null) {
@@ -1936,9 +1933,9 @@ class ProCamera2Controller(private val context: Context) {
                         val bytes = ByteArray(buffer.remaining())
                         buffer.get(bytes)
                         val decoded = decodeScaledAndRotated(bytes, maxDecodeDimension, sensorOrientation, isFront)
-                        if (!frameDeferred.isCompleted) frameDeferred.complete(decoded)
-                    } catch (t: Throwable) {
-                        if (!frameDeferred.isCompleted) frameDeferred.complete(null)
+                        frameDeferred.complete(decoded)
+                    } catch (_: Exception) {
+                        frameDeferred.complete(null)
                     } finally {
                         img.close()
                     }
@@ -1947,10 +1944,8 @@ class ProCamera2Controller(private val context: Context) {
 
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
-                // Explicitly mark this as a still request. Some OEM Camera2 HALs
-                // otherwise reject a JPEG request built from a preview-configured session.
-                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
                 applyActiveControlsToBuilder(this, isVideo = false)
+                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
 
                 if (disableIspSharpening) {
                     set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
@@ -1969,39 +1964,32 @@ class ProCamera2Controller(private val context: Context) {
                 set(CaptureRequest.JPEG_QUALITY, 95.toByte())
             }
 
-            try {
-                session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureFailed(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        failure: CaptureFailure
-                    ) {
-                        if (!captureError.isCompleted) {
-                            captureError.complete("Camera2 capture failed: reason=${failure.reason}, sequence=${failure.sequenceId}")
-                        }
-                        if (!frameDeferred.isCompleted) frameDeferred.complete(null)
-                    }
+            val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CameraCaptureSession.CaptureFailure
+                ) {
+                    frameDeferred.complete(null)
+                }
 
-                    override fun onCaptureSequenceAborted(
-                        session: CameraCaptureSession,
-                        sequenceId: Int
-                    ) {
-                        if (!captureError.isCompleted) {
-                            captureError.complete("Camera2 capture sequence aborted: $sequenceId")
-                        }
-                        if (!frameDeferred.isCompleted) frameDeferred.complete(null)
-                    }
-                }, bgHandler)
-            } catch (t: Throwable) {
-                if (!captureError.isCompleted) captureError.complete(t.message ?: t.javaClass.simpleName)
-                if (!frameDeferred.isCompleted) frameDeferred.complete(null)
+                override fun onCaptureSequenceAborted(
+                    session: CameraCaptureSession,
+                    sequenceId: Int
+                ) {
+                    frameDeferred.complete(null)
+                }
             }
 
-            // Give slow OEM JPEG encoders enough time, but never hang forever.
-            val bmp = withTimeoutOrNull(8000L) { frameDeferred.await() }
-            if (bmp != null) {
-                bitmaps.add(bmp)
-                onFrameCaptured(i + 1, frameCount)
+            try {
+                session.capture(builder.build(), captureCallback, bgHandler)
+                val bmp = withTimeoutOrNull(6500L) { frameDeferred.await() }
+                if (bmp != null) {
+                    bitmaps.add(bmp)
+                    onFrameCaptured(i + 1, frameCount)
+                }
+            } finally {
+                reader.setOnImageAvailableListener(null, null)
             }
         }
         return bitmaps
@@ -2019,16 +2007,10 @@ class ProCamera2Controller(private val context: Context) {
         val handler = bgHandler ?: return null
 
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        drainJpegReader(reader)
         val deferred = CompletableDeferred<Bitmap?>()
-        try {
-            while (true) {
-                val stale = reader.acquireLatestImage() ?: break
-                stale.close()
-            }
-        } catch (_: Exception) {
-        }
         reader.setOnImageAvailableListener({ r ->
-            val img = r.acquireLatestImage()
+            val img = try { r.acquireLatestImage() } catch (_: Exception) { null }
             if (img != null) {
                 try {
                     val buf = img.planes[0].buffer
@@ -2045,30 +2027,27 @@ class ProCamera2Controller(private val context: Context) {
 
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader.surface)
-            previewSurface?.let { addTarget(it) }
-            set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
             applyActiveControlsToBuilder(this, isVideo = false)
+            set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
             set(CaptureRequest.JPEG_QUALITY, 93.toByte())
         }
         return try {
-            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+            val callback = object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureFailed(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
-                    failure: CaptureFailure
-                ) {
-                    if (!deferred.isCompleted) deferred.complete(null)
+                    failure: CameraCaptureSession.CaptureFailure
+                ) { deferred.complete(null) }
+                override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                    deferred.complete(null)
                 }
-                override fun onCaptureSequenceAborted(
-                    session: CameraCaptureSession,
-                    sequenceId: Int
-                ) {
-                    if (!deferred.isCompleted) deferred.complete(null)
-                }
-            }, handler)
-            withTimeoutOrNull(5000L) { deferred.await() }
+            }
+            session.capture(builder.build(), callback, handler)
+            withTimeoutOrNull(3500L) { deferred.await() }
         } catch (_: Exception) {
             null
+        } finally {
+            reader.setOnImageAvailableListener(null, null)
         }
     }
 
