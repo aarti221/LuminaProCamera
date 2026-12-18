@@ -40,13 +40,15 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.luminapro.camera.model.CaptureMode
-import com.luminapro.camera.ui.AdaptiveGalleryScreen
 import com.luminapro.camera.ui.AdaptiveRefreshRateManager
-import com.luminapro.camera.ui.CameraScreen
 import com.luminapro.camera.ui.CameraViewModel
-import com.luminapro.camera.ui.ColorGradingEditorScreen
-import com.luminapro.camera.ui.LaunchSplashOverlay
-import com.luminapro.camera.ui.VideoGradingPlayerScreen
+import com.luminapro.camera.ui.glass.GlassCameraScreen
+import com.luminapro.camera.ui.glass.GlassGalleryScreen
+import com.luminapro.camera.ui.glass.GlassPhotoEditorScreen
+import com.luminapro.camera.ui.glass.GlassSplashOverlay
+import com.luminapro.camera.ui.glass.GlassVideoEditorScreen
+import com.luminapro.camera.ui.glass.LocalGlassPalette
+import com.luminapro.camera.ui.glass.glassPaletteFor
 import com.luminapro.camera.ui.theme.AppleGold
 import com.luminapro.camera.ui.theme.LuminaProTheme
 import com.luminapro.camera.ui.theme.ObsidianBg
@@ -197,6 +199,9 @@ class MainActivity : ComponentActivity() {
                     // Double Swipe-Back / Double Back Press Exit Guard on Main Camera Home
                     var lastHomeBackMs by remember { mutableLongStateOf(0L) }
 
+                    CompositionLocalProvider(
+                        LocalGlassPalette provides glassPaletteFor(uiState.betaUi.theme, uiState.betaUi.liquidFrostyBlend)
+                    ) {
                     Box(modifier = Modifier.fillMaxSize().background(ObsidianBg)) {
                         NavHost(
                             navController = navController,
@@ -243,7 +248,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
 
-                                CameraScreen(
+                                GlassCameraScreen(
                                     viewModel = viewModel,
                                     hudRevealed = hudRevealed,
                                     onReplayLaunch = {
@@ -266,9 +271,8 @@ class MainActivity : ComponentActivity() {
                                     navController.popBackStack(LuminaRoute.CAMERA, inclusive = false)
                                 }
 
-                                AdaptiveGalleryScreen(
+                                GlassGalleryScreen(
                                     viewModel = viewModel,
-                                    widthSizeClass = windowSizeClass.widthSizeClass,
                                     onBackToCamera = {
                                         navController.popBackStack(LuminaRoute.CAMERA, inclusive = false)
                                     },
@@ -293,10 +297,9 @@ class MainActivity : ComponentActivity() {
 
                                 val item = selectedMedia
                                 if (item != null && !item.isVideo) {
-                                    ColorGradingEditorScreen(
+                                    GlassPhotoEditorScreen(
                                         item = item,
                                         viewModel = viewModel,
-                                        isExpandedScreen = (windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded),
                                         onClose = {
                                             viewModel.selectGalleryItem(null)
                                             navController.popBackStack()
@@ -322,10 +325,9 @@ class MainActivity : ComponentActivity() {
 
                                 val item = selectedMedia
                                 if (item != null && item.isVideo) {
-                                    VideoGradingPlayerScreen(
+                                    GlassVideoEditorScreen(
                                         item = item,
                                         viewModel = viewModel,
-                                        isExpandedScreen = (windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded),
                                         onClose = {
                                             viewModel.selectGalleryItem(null)
                                             navController.popBackStack()
@@ -341,9 +343,9 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // Cinema 9-Blade Mechanical Aperture Launch Overlay
+                        // Glass aperture launch overlay
                         if (showLaunchOverlay) {
-                            LaunchSplashOverlay(
+                            GlassSplashOverlay(
                                 replayKey = launchReplayKey,
                                 onApertureOpening = { hudRevealed = true },
                                 onAnimationFinished = {
@@ -352,6 +354,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         }
+                    }
                     }
                 }
             }
