@@ -47,6 +47,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val _galleryItems = MutableStateFlow<List<GalleryMediaItem>>(emptyList())
     val galleryItems: StateFlow<List<GalleryMediaItem>> = _galleryItems.asStateFlow()
 
+    private val _selectedGalleryItem = MutableStateFlow<GalleryMediaItem?>(null)
+    val selectedGalleryItem: StateFlow<GalleryMediaItem?> = _selectedGalleryItem.asStateFlow()
+
     private var lastAutoCaptureTimeMs: Long = 0L
     private var recordingTimerJob: Job? = null
     private var focusFadeJob: Job? = null
@@ -163,8 +166,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun cycleColorProfile() {
         val values = ColorProfile.entries
         val next = values[(_uiState.value.colorProfile.ordinal + 1) % values.size]
-        _uiState.update { it.copy(colorProfile = next) }
-        showToast("Color Profile: ${next.label}")
+        setColorProfile(next)
+    }
+
+    fun setColorProfile(profile: ColorProfile) {
+        _uiState.update { it.copy(colorProfile = profile) }
+        showToast("Color Profile: ${profile.label}")
     }
 
     fun cycleFlash() {
@@ -435,7 +442,39 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleProDrawer() {
-        _uiState.update { it.copy(showProDrawer = !it.showProDrawer) }
+        _uiState.update { it.copy(showProDrawer = !it.showProDrawer, showTopToolsDrawer = false) }
+    }
+
+    fun closeProDrawer() {
+        _uiState.update { it.copy(showProDrawer = false) }
+    }
+
+    fun toggleTopToolsDrawer() {
+        _uiState.update { it.copy(showTopToolsDrawer = !it.showTopToolsDrawer) }
+    }
+
+    fun closeTopToolsDrawer() {
+        _uiState.update { it.copy(showTopToolsDrawer = false) }
+    }
+
+    fun cycleHudStyle() {
+        val entries = HudStyle.entries
+        val next = entries[(_uiState.value.hudStyle.ordinal + 1) % entries.size]
+        _uiState.update {
+            it.copy(
+                hudStyle = next,
+                showHistogram = when (next) {
+                    HudStyle.APPLE_CLEAN -> false
+                    HudStyle.BLACKMAGIC_CINE -> true
+                    HudStyle.LUMINA_HYBRID -> it.showHistogram
+                }
+            )
+        }
+        showToast("HUD: ${next.fullLabel}")
+    }
+
+    fun selectGalleryItem(item: GalleryMediaItem?) {
+        _selectedGalleryItem.value = item
     }
 
     fun updateManualParams(params: ProManualParams) {

@@ -1,6 +1,7 @@
 package com.luminapro.camera.ui
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -8,8 +9,16 @@ import android.hardware.SensorManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,15 +38,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -48,19 +62,25 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.luminapro.camera.gpu.ProGpuViewfinderView
 import com.luminapro.camera.model.*
 import com.luminapro.camera.ui.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
 fun CameraScreen(
     viewModel: CameraViewModel,
+    hudRevealed: Boolean = true,
+    onReplayLaunch: () -> Unit = {},
     onOpenGallery: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
+    val galleryItems by viewModel.galleryItems.collectAsState()
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -68,6 +88,45 @@ fun CameraScreen(
     var gpuViewRef by remember { mutableStateOf<ProGpuViewfinderView?>(null) }
     var rollDegrees by remember { mutableFloatStateOf(0f) }
     val rollDegreesRef = remember { mutableFloatStateOf(0f) }
+    var activeDialParam by remember { mutableStateOf(ProDialParam.SHUTTER) }
+
+    // Live thumbnail for bottom-left Gallery button
+    var latestThumb by remember { mutableStateOf<Bitmap?>(null) }
+    val latestMedia = galleryItems.firstOrNull()
+    LaunchedEffect(latestMedia?.uri, state.lastSavedUri) {
+        val targetUri = state.lastSavedUri ?: latestMedia?.uri
+        if (targetUri != null) {
+            latestThumb = withContext(Dispatchers.IO) {
+                if (latestMedia != null && latestMedia.uri == targetUri && latestMedia.isVideo) {
+                    viewModel.mediaExport.loadVideoThumbnail(targetUri, targetSize = 160)
+                } else {
+                    viewModel.mediaExport.decodeBitmap(targetUri, maxDimension = 180)
+                }
+            }
+        }
+    }
+
+    // Staggered HUD Cascade Entrance synchronized with the 9-Blade Launch Animation
+    val topHudAlpha by animateFloatAsState(
+        targetValue = if (hudRevealed) 1f else 0f,
+        animationSpec = tween(420),
+        label = "topHudAlpha"
+    )
+    val topHudOffset by animateDpAsState(
+        targetValue = if (hudRevealed) 0.dp else (-18).dp,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "topHudOffset"
+    )
+    val botHudAlpha by animateFloatAsState(
+        targetValue = if (hudRevealed) 1f else 0f,
+        animationSpec = tween(480, delayMillis = 80),
+        label = "botHudAlpha"
+    )
+    val botHudOffset by animateDpAsState(
+        targetValue = if (hudRevealed) 0.dp else 22.dp,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "botHudOffset"
+    )
 
     val reticleScale = remember { Animatable(1f) }
     val fe = state.focusExposure
@@ -98,11 +157,7 @@ fun CameraScreen(
         gpuViewRef?.setAnalysisEnabled(needsAiFrames)
     }
 
-    // NOTE: gpuViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // closing the camera and releasing its SurfaceTexture ("Surface was abandoned").
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, gpuViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> gpuViewRef?.onResume()
@@ -159,6 +214,9 @@ fun CameraScreen(
             .fillMaxSize()
             .background(ObsidianBg)
     ) {
+        // =====================================================================
+        // 1. FULL-BLEED OPENGL ES 3.0 GPU VIEWFINDER + APPLE/XIAOMI GESTURE LAYER
+        // =====================================================================
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -196,6 +254,7 @@ fun CameraScreen(
                                 if (isDraggingEv) {
                                     viewModel.onExposureSwipeEnd()
                                 } else if (!longPressTriggered) {
+                                    viewModel.closeTopToolsDrawer()
                                     viewModel.onTapToFocus(startNx, startNy)
                                 }
                                 break
@@ -251,28 +310,32 @@ fun CameraScreen(
                 }
             )
 
+            // Viewfinder Precision Guides: Rule-of-Thirds, Cinema Horizon Level, Person Tracker & Focus/EV Sun Reticle
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
 
                 if (state.showGrid) {
-                    val gridColor = Color.White.copy(alpha = 0.22f)
-                    drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1.5f)
-                    drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1.5f)
-                    drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1.5f)
-                    drawLine(gridColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = 1.5f)
+                    val gridColor = Color.White.copy(alpha = 0.19f)
+                    drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1.2f)
+                    drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1.2f)
+                    drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1.2f)
+                    drawLine(gridColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = 1.2f)
 
-                    val isLevel = abs(rollDegrees) < 2.5f
-                    val lvlColor = if (isLevel) MintOptimal else AppleGold.copy(alpha = 0.8f)
+                    // Precision Dual-Tick Horizon Level
+                    val isLevel = abs(rollDegrees) < 2.2f
+                    val lvlColor = if (isLevel) MintOptimal else AppleGold.copy(alpha = 0.85f)
                     val cx = w / 2f
                     val cy = h / 2f
-                    drawLine(lvlColor, Offset(cx - 55f, cy), Offset(cx + 55f, cy), strokeWidth = 3f)
+                    drawLine(Color.White.copy(alpha = 0.35f), Offset(cx - 88f, cy), Offset(cx - 56f, cy), strokeWidth = 2f)
+                    drawLine(Color.White.copy(alpha = 0.35f), Offset(cx + 56f, cy), Offset(cx + 88f, cy), strokeWidth = 2f)
+                    drawLine(lvlColor, Offset(cx - 46f, cy), Offset(cx + 46f, cy), strokeWidth = 2.8f, cap = StrokeCap.Round)
                 }
 
                 state.trackedPeople.forEach { person ->
                     val rect = person.normalizedBox
-                    val boxColor = if (person.isLocked) AppleGold else Color.White.copy(alpha = 0.6f)
-                    val strokeW = if (person.isLocked) 5f else 2.5f
+                    val boxColor = if (person.isLocked) AppleGold else Color.White.copy(alpha = 0.65f)
+                    val strokeW = if (person.isLocked) 4.5f else 2.2f
                     drawRect(
                         color = boxColor,
                         topLeft = Offset(rect.left * w, rect.top * h),
@@ -284,7 +347,7 @@ fun CameraScreen(
                 if (fe.isVisible) {
                     val cx = fe.normalizedX * w
                     val cy = fe.normalizedY * h
-                    val boxSize = 148f * reticleScale.value
+                    val boxSize = 144f * reticleScale.value
                     val half = boxSize / 2f
 
                     val reticleColor = when {
@@ -295,12 +358,12 @@ fun CameraScreen(
                     }
 
                     if (fe.isAeAfLocked) {
-                        val outerPad = 14f
+                        val outerPad = 12f
                         drawRect(
-                            color = AppleGold.copy(alpha = 0.55f),
+                            color = AppleGold.copy(alpha = 0.50f),
                             topLeft = Offset(cx - half - outerPad, cy - half - outerPad),
                             size = Size(boxSize + outerPad * 2f, boxSize + outerPad * 2f),
-                            style = Stroke(width = 2.5f)
+                            style = Stroke(width = 2.2f)
                         )
                     }
 
@@ -308,36 +371,36 @@ fun CameraScreen(
                         color = reticleColor,
                         topLeft = Offset(cx - half, cy - half),
                         size = Size(boxSize, boxSize),
-                        style = Stroke(width = if (fe.isAeAfLocked) 4f else 3f)
+                        style = Stroke(width = if (fe.isAeAfLocked) 3.8f else 2.8f)
                     )
 
                     val tickLen = 14f
-                    drawLine(reticleColor, Offset(cx, cy - half), Offset(cx, cy - half + tickLen), strokeWidth = 3f)
-                    drawLine(reticleColor, Offset(cx, cy + half), Offset(cx, cy + half - tickLen), strokeWidth = 3f)
-                    drawLine(reticleColor, Offset(cx - half, cy), Offset(cx - half + tickLen, cy), strokeWidth = 3f)
-                    drawLine(reticleColor, Offset(cx + half, cy), Offset(cx + half - tickLen, cy), strokeWidth = 3f)
+                    drawLine(reticleColor, Offset(cx, cy - half), Offset(cx, cy - half + tickLen), strokeWidth = 2.8f)
+                    drawLine(reticleColor, Offset(cx, cy + half), Offset(cx, cy + half - tickLen), strokeWidth = 2.8f)
+                    drawLine(reticleColor, Offset(cx - half, cy), Offset(cx - half + tickLen, cy), strokeWidth = 2.8f)
+                    drawLine(reticleColor, Offset(cx + half, cy), Offset(cx + half - tickLen, cy), strokeWidth = 2.8f)
 
                     if (fe.isAeAfLocked) {
-                        drawCircle(color = AppleGold, radius = 5f, center = Offset(cx, cy))
+                        drawCircle(color = AppleGold, radius = 4.5f, center = Offset(cx, cy))
                     }
 
-                    val placeOnLeft = (cx + half + 90f) > w
-                    val sliderX = if (placeOnLeft) cx - half - 46f else cx + half + 46f
-                    val trackHalfH = 128f
+                    val placeOnLeft = (cx + half + 88f) > w
+                    val sliderX = if (placeOnLeft) cx - half - 44f else cx + half + 44f
+                    val trackHalfH = 124f
                     val trackTop = (cy - trackHalfH).coerceIn(110f, h - 260f)
                     val trackBottom = (trackTop + trackHalfH * 2f).coerceAtMost(h - 140f)
                     val sunY = trackBottom - fe.evNormalized * (trackBottom - trackTop)
 
-                    val railAlpha = if (fe.isDraggingExposure || fe.evIndex != 0) 0.92f else 0.42f
-                    val sunRadius = 15f
-                    val gap = sunRadius + 14f
+                    val railAlpha = if (fe.isDraggingExposure || fe.evIndex != 0) 0.92f else 0.40f
+                    val sunRadius = 14.5f
+                    val gap = sunRadius + 13f
 
                     if (sunY - gap > trackTop) {
                         drawLine(
                             color = AppleGold.copy(alpha = railAlpha),
                             start = Offset(sliderX, trackTop),
                             end = Offset(sliderX, sunY - gap),
-                            strokeWidth = 3f,
+                            strokeWidth = 2.8f,
                             cap = StrokeCap.Round
                         )
                     }
@@ -346,7 +409,7 @@ fun CameraScreen(
                             color = AppleGold.copy(alpha = railAlpha),
                             start = Offset(sliderX, sunY + gap),
                             end = Offset(sliderX, trackBottom),
-                            strokeWidth = 3f,
+                            strokeWidth = 2.8f,
                             cap = StrokeCap.Round
                         )
                     }
@@ -363,38 +426,45 @@ fun CameraScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 156.dp)
+                        .padding(top = 152.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xCC0D1017))
+                        .background(GlassDark)
                         .border(1.dp, AppleGold.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
                         .padding(horizontal = 12.dp, vertical = 5.dp)
                 ) {
                     val evText = String.format("%+.1f EV", fe.evStops)
-                    val prefix = if (fe.isAeAfLocked) "AE/AF LOCK • " else ""
+                    val prefix = if (fe.isAeAfLocked) "AE/AF LOCK · " else ""
                     Text(
                         text = "$prefix$evText",
                         color = AppleGold,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.ExtraBold
                     )
                 }
             }
         }
 
+        // =====================================================================
+        // 2. TOP APPLE FLOATING BAR + BLACKMAGIC TELEMETRY + COLLAPSIBLE TOOLS DRAWER
+        // =====================================================================
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .offset(y = topHudOffset)
+                .graphicsLayer { alpha = topHudAlpha }
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
+            // 2A. Sleek Apple-Style Floating Capsule Top Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(RoundedCornerShape(26.dp))
                     .background(GlassSurface)
-                    .border(1.dp, SubtleBorder, RoundedCornerShape(24.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .border(1.dp, SubtleBorder, RoundedCornerShape(26.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -406,7 +476,8 @@ fun CameraScreen(
                             FlashSetting.ON -> Icons.Rounded.FlashOn
                         },
                         contentDescription = "Flash",
-                        tint = if (state.flash == FlashSetting.ON) AppleGold else Color.White
+                        tint = if (state.flash == FlashSetting.ON) AppleGold else Color.White,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
@@ -418,166 +489,275 @@ fun CameraScreen(
                 )
 
                 PillToggle(
-                    label = if (state.useMaxSensorArea) "MAX ${state.capabilities.maxSensorMegapixels.toInt()}MP" else "STD",
+                    label = if (state.useMaxSensorArea) "${state.capabilities.maxSensorMegapixels.toInt()}MP" else "STD",
                     active = state.useMaxSensorArea,
                     accent = LeicaRed,
                     onClick = { viewModel.toggleMaxSensorArea() }
                 )
 
                 PillToggle(
-                    label = "AI COMP",
-                    active = state.aiCompositionEnabled,
-                    accent = MintOptimal,
-                    onClick = { viewModel.toggleAiComposition() }
+                    label = state.hudStyle.label,
+                    active = state.hudStyle == HudStyle.BLACKMAGIC_CINE,
+                    accent = CyanPeak,
+                    onClick = { viewModel.cycleHudStyle() }
                 )
 
-                IconButton(onClick = { viewModel.toggleGrid() }, modifier = Modifier.size(34.dp)) {
+                // Apple-Style Expandable Tools Drawer Chevron
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (state.showTopToolsDrawer) AppleGold else GlassPill)
+                        .clickable { viewModel.toggleTopToolsDrawer() },
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
-                        Icons.Rounded.GridOn,
-                        contentDescription = "Grid",
-                        tint = if (state.showGrid) AppleGold else Color.White.copy(alpha = 0.55f)
+                        imageVector = if (state.showTopToolsDrawer) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = "Camera Tools",
+                        tint = if (state.showTopToolsDrawer) Color.Black else Color.White,
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (fe.isAeAfLocked) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(AppleGold)
-                            .clickable { viewModel.unlockAeAfLock() }
-                            .padding(horizontal = 11.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = "AE/AF LOCK  ✕",
-                            color = Color.Black,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
+            // 2B. Blackmagic Cinema Monospace Telemetry Strip (in HYBRID & CINE HUD modes, or when recording/locked)
+            val showTelemetry = state.hudStyle != HudStyle.APPLE_CLEAN ||
+                state.isRecordingVideo ||
+                fe.isAeAfLocked ||
+                state.mode == CaptureMode.NIGHT ||
+                state.aiCompositionEnabled
 
-                if (state.mode == CaptureMode.NIGHT || fe.isLowLightBoostActive) {
-                    val hwLlb = fe.isLowLightBoostActive
-                    PillToggle(
-                        label = if (hwLlb) "☾ HW NIGHT BOOST" else if (state.lowLightBoostEnabled) "☾ GPU NIGHT BOOST" else "☾ BOOST OFF",
-                        active = state.lowLightBoostEnabled || hwLlb,
-                        accent = AppleGold,
-                        onClick = { viewModel.toggleLowLightBoost() }
-                    )
-                }
-
-                PillToggle(
-                    label = state.colorProfile.label,
-                    active = state.liveLutPreviewEnabled && state.colorProfile != ColorProfile.APPLE_NATURAL,
-                    accent = LeicaRed,
-                    onClick = { viewModel.cycleColorProfile() }
-                )
-
-                PillToggle(
-                    label = if (state.focusPeakingEnabled) "PEAK ${state.peakingColor.label.uppercase()}" else "PEAK",
-                    active = state.focusPeakingEnabled,
-                    accent = Color(state.peakingColor.r, state.peakingColor.g, state.peakingColor.b),
-                    onClick = {
-                        if (!state.focusPeakingEnabled) {
-                            viewModel.toggleFocusPeaking()
-                        } else if (state.peakingColor == PeakingColor.CYAN) {
-                            viewModel.toggleFocusPeaking()
-                        } else {
-                            viewModel.cyclePeakingColor()
+            if (showTelemetry) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (state.isRecordingVideo) {
+                        val mins = state.recordingElapsedSec / 60
+                        val secs = state.recordingElapsedSec % 60
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(LeicaRed)
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = String.format("● %02d:%02d  %s%d %s", mins, secs, state.videoResolution.label, state.videoFps, state.videoDynamicRange.label),
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         }
                     }
-                )
 
-                PillToggle(
-                    label = "ZEBRA",
-                    active = state.zebrasEnabled,
-                    accent = LeicaRed,
-                    onClick = { viewModel.toggleZebras() }
-                )
+                    if (fe.isAeAfLocked) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AppleGold)
+                                .clickable { viewModel.unlockAeAfLock() }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "AE/AF LOCK ✕",
+                                color = Color.Black,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
 
-                PillToggle(
-                    label = "HIST",
-                    active = state.showHistogram,
-                    accent = AppleGold,
-                    onClick = { viewModel.toggleHistogram() }
-                )
-
-                val isoLabel = fe.liveIso?.let { "ISO $it" } ?: "ISO --"
-                val shutterLabel = fe.liveExposureNs?.let { ns ->
-                    val denom = (1_000_000_000.0 / ns.coerceAtLeast(1L)).toInt()
-                    if (denom >= 1) "1/${denom}s" else String.format("%.1fs", ns / 1e9)
-                } ?: "--"
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(GlassSurface)
-                        .border(1.dp, SubtleBorder, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 9.dp, vertical = 5.dp)
-                ) {
-                    val focalLabel = fe.activeFocalLength35mm?.let { "${it}mm" } ?: "${state.capabilities.activeLensFocal35mm}mm"
-                    Text(
-                        text = "$focalLabel • $isoLabel • $shutterLabel • ${String.format("%+.1fEV", fe.evStops)}",
-                        color = Color.White.copy(alpha = 0.88f),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-
-                if (state.lockedPersonId != null) {
-                    PillToggle(
-                        label = "PERSON LOCK ✕",
-                        active = true,
-                        accent = AppleGold,
-                        onClick = { viewModel.clearPersonLock() }
-                    )
-                }
-
-                if (state.aiCompositionEnabled) {
-                    val comp = state.composition
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(if (comp.isOptimal) MintOptimal.copy(alpha = 0.25f) else GlassSurface)
-                            .border(1.dp, if (comp.isOptimal) MintOptimal else SubtleBorder, RoundedCornerShape(16.dp))
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) {
-                        Text(
-                            text = "AI ${comp.score}% • ${comp.hint}",
-                            color = if (comp.isOptimal) MintOptimal else Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
+                    if (state.mode == CaptureMode.NIGHT || fe.isLowLightBoostActive) {
+                        val hwLlb = fe.isLowLightBoostActive
+                        PillToggle(
+                            label = if (hwLlb) "☾ HW NIGHT" else if (state.lowLightBoostEnabled) "☾ NIGHT BOOST" else "☾ BOOST OFF",
+                            active = state.lowLightBoostEnabled || hwLlb,
+                            accent = AppleGold,
+                            onClick = { viewModel.toggleLowLightBoost() }
                         )
                     }
-                }
 
-                if (state.isRecordingVideo) {
-                    val mins = state.recordingElapsedSec / 60
-                    val secs = state.recordingElapsedSec % 60
-                    Box(
+                    // Blackmagic-style Segmented Telemetry Cell
+                    val focalLabel = fe.activeFocalLength35mm?.let { "${it}mm" } ?: "${state.capabilities.activeLensFocal35mm}mm"
+                    val isoLabel = fe.liveIso?.toString() ?: "--"
+                    val shutterLabel = fe.liveExposureNs?.let { formatShutterNs(it) } ?: "--"
+
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(LeicaRed)
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(GlassDark)
+                            .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CineTelemetryCell("LENS", focalLabel, AppleGold)
+                        CineTelemetryCell("ISO", isoLabel, Color.White)
+                        CineTelemetryCell("SHUTTER", shutterLabel, Color.White)
+                        CineTelemetryCell("EV", String.format("%+.1f", fe.evStops), if (fe.evIndex != 0) AppleGold else Color.White)
+                        if (state.hudStyle == HudStyle.BLACKMAGIC_CINE) {
+                            CineTelemetryCell("LUT", state.colorProfile.label.take(6).uppercase(), LeicaRed)
+                        }
+                    }
+
+                    if (state.lockedPersonId != null) {
+                        PillToggle(
+                            label = "PERSON LOCK ✕",
+                            active = true,
+                            accent = AppleGold,
+                            onClick = { viewModel.clearPersonLock() }
+                        )
+                    }
+
+                    if (state.aiCompositionEnabled) {
+                        val comp = state.composition
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (comp.isOptimal) MintOptimal.copy(alpha = 0.24f) else GlassDark)
+                                .border(1.dp, if (comp.isOptimal) MintOptimal else SubtleBorder, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "AI ${comp.score}% · ${comp.hint}",
+                                color = if (comp.isOptimal) MintOptimal else Color.White,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2C. Collapsible Apple-Style Top Tools & LUT Drawer (Keeps Viewfinder Uncluttered!)
+            AnimatedVisibility(
+                visible = state.showTopToolsDrawer,
+                enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(GlassDark)
+                        .border(1.dp, SubtleBorder, RoundedCornerShape(18.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // Row 1: Real-Time GPU Color LUT Profiles
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = String.format("REC %02d:%02d • %s%d %s • %dM", mins, secs, state.videoResolution.label, state.videoFps, state.videoDynamicRange.label, state.videoBitrateMbps),
-                            color = Color.White,
-                            fontSize = 11.sp,
+                            text = "LIVE GPU COLOR PROFILE",
+                            color = MutedText,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp
+                        )
+                        Text(
+                            text = state.colorProfile.label,
+                            color = AppleGold,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        ColorProfile.entries.forEach { prof ->
+                            val selected = state.colorProfile == prof
+                            PillToggle(
+                                label = prof.label,
+                                active = selected,
+                                accent = if (prof == ColorProfile.LEICA_MONOCHROM) Color.White else LeicaRed,
+                                onClick = { viewModel.setColorProfile(prof) }
+                            )
+                        }
+                    }
+
+                    // Row 2: GPU Monitoring Tools + Hardware Polish
+                    Text(
+                        text = "GPU MONITORING & ASSISTS",
+                        color = MutedText,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.2.sp
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        PillToggle(
+                            label = if (state.focusPeakingEnabled) "PEAK ${state.peakingColor.label.uppercase()}" else "PEAK",
+                            active = state.focusPeakingEnabled,
+                            accent = Color(state.peakingColor.r, state.peakingColor.g, state.peakingColor.b),
+                            onClick = {
+                                if (!state.focusPeakingEnabled) {
+                                    viewModel.toggleFocusPeaking()
+                                } else if (state.peakingColor == PeakingColor.CYAN) {
+                                    viewModel.toggleFocusPeaking()
+                                } else {
+                                    viewModel.cyclePeakingColor()
+                                }
+                            }
+                        )
+                        PillToggle(
+                            label = "ZEBRA 94%",
+                            active = state.zebrasEnabled,
+                            accent = LeicaRed,
+                            onClick = { viewModel.toggleZebras() }
+                        )
+                        PillToggle(
+                            label = "RGB HIST",
+                            active = state.showHistogram,
+                            accent = AppleGold,
+                            onClick = { viewModel.toggleHistogram() }
+                        )
+                        PillToggle(
+                            label = "GRID",
+                            active = state.showGrid,
+                            accent = AppleGold,
+                            onClick = { viewModel.toggleGrid() }
+                        )
+                        PillToggle(
+                            label = "AI COMP",
+                            active = state.aiCompositionEnabled,
+                            accent = MintOptimal,
+                            onClick = { viewModel.toggleAiComposition() }
+                        )
+                        PillToggle(
+                            label = if (state.volumeButtonShutterEnabled) "VOL SHUTTER" else "VOL OFF",
+                            active = state.volumeButtonShutterEnabled,
+                            accent = CyanPeak,
+                            onClick = { viewModel.toggleVolumeButtonShutter() }
+                        )
+                        PillToggle(
+                            label = "▶ INTRO",
+                            active = false,
+                            accent = AppleGold,
+                            onClick = {
+                                viewModel.closeTopToolsDrawer()
+                                onReplayLaunch()
+                            }
+                        )
+                    }
                 }
             }
 
-            if (state.showHistogram) {
+            // 2D. Floating Compact Live RGB Histogram (Top-Right when enabled)
+            if (state.showHistogram && !state.showTopToolsDrawer) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
@@ -590,14 +770,17 @@ fun CameraScreen(
             }
         }
 
+        // =====================================================================
+        // 3. PROCESSING HUD & FLOATING GLASS TOAST
+        // =====================================================================
         if (state.isProcessing) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(horizontal = 32.dp)
                     .clip(RoundedCornerShape(22.dp))
-                    .background(Color(0xE60D0F15))
-                    .border(1.dp, AppleGold.copy(alpha = 0.5f), RoundedCornerShape(22.dp))
+                    .background(Color(0xEB0A0C12))
+                    .border(1.dp, AppleGold.copy(alpha = 0.55f), RoundedCornerShape(22.dp))
                     .padding(20.dp)
             ) {
                 Column(
@@ -616,6 +799,7 @@ fun CameraScreen(
                             text = state.processingSubtitle,
                             color = AppleGold,
                             fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium
                         )
                     }
@@ -635,39 +819,55 @@ fun CameraScreen(
                     .align(Alignment.TopCenter)
                     .padding(top = 118.dp)
                     .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xDD11141C))
-                    .border(1.dp, AppleGold.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
+                    .background(GlassDark)
+                    .border(1.dp, AppleGold.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
                     .padding(horizontal = 14.dp, vertical = 7.dp)
             ) {
-                Text(text = msg, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = msg,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
 
+        // =====================================================================
+        // 4. REDESIGNED BOTTOM CONTROL DECK (GRADIENT GLASS + XIAOMI DIAL + APPLE SHUTTER)
+        // =====================================================================
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color(0xCC07080B))
+                .offset(y = botHudOffset)
+                .graphicsLayer { alpha = botHudAlpha }
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color(0xCC040507), Color(0xF5040507))
+                    )
+                )
                 .navigationBarsPadding()
-                .padding(top = 8.dp, bottom = 14.dp),
+                .padding(top = 14.dp, bottom = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Mode-Specific Floating Option Strip
             when (state.mode) {
                 CaptureMode.NIGHT -> {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         val llbStatus = when {
-                            fe.isLowLightBoostActive -> "HARDWARE LOW-LIGHT BOOST ACTIVE"
-                            state.lowLightBoostEnabled -> "NIGHT TEMPORAL STACK • HOLD STEADY"
+                            fe.isLowLightBoostActive -> "HW LOW-LIGHT BOOST ACTIVE"
+                            state.lowLightBoostEnabled -> "NIGHT TEMPORAL STACK · HOLD STEADY"
                             else -> "LOW-LIGHT BOOST OFF"
                         }
                         Text(
                             text = llbStatus,
                             color = AppleGold.copy(alpha = 0.92f),
-                            fontSize = 10.sp,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold
                         )
                         Row(
@@ -697,7 +897,7 @@ fun CameraScreen(
                 CaptureMode.SUPER_RES_8K -> {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         val caps = state.capabilities
                         val sensorInfo = if (state.useMaxSensorArea) {
@@ -708,7 +908,8 @@ fun CameraScreen(
                         Text(
                             text = sensorInfo,
                             color = AppleGold.copy(alpha = 0.9f),
-                            fontSize = 10.sp,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold
                         )
                         Row(
@@ -756,44 +957,30 @@ fun CameraScreen(
                                 accent = LeicaRed,
                                 onClick = { viewModel.cyclePortraitBokehStyle() }
                             )
-                            val focusHint = if (state.capabilities.supportsFocusDistanceControl) {
-                                "4 DETAIL + 4 OPTICAL DEPTH SWEEP"
-                            } else {
-                                "8F RGB HAIR-STRAND MATTE"
+                            Text(
+                                text = if (state.capabilities.supportsFocusDistanceControl) "4 DETAIL + 4 DEPTH SWEEP" else "8F RGB HAIR MATTE",
+                                color = MintOptimal,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        TactileRulerDial(
+                            label = "Optical Aperture",
+                            valueText = "f/${String.format("%.1f", state.portraitFStop)}",
+                            normalizedValue = ((state.portraitFStop - 1.4f) / (16.0f - 1.4f)).coerceIn(0f, 1f),
+                            accentColor = AppleGold,
+                            tickCount = 36,
+                            onNormalizedChange = { n ->
+                                viewModel.setPortraitFStop(1.4f + n * (16.0f - 1.4f))
                             }
-                            Text(
-                                text = focusHint,
-                                color = MintOptimal.copy(alpha = 0.9f),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "f/${String.format("%.1f", state.portraitFStop)}",
-                                color = AppleGold,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Slider(
-                                value = state.portraitFStop,
-                                onValueChange = { viewModel.setPortraitFStop(it) },
-                                valueRange = 1.4f..16.0f,
-                                modifier = Modifier.weight(1f),
-                                colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
-                            )
-                            Text("BOKEH", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
-                        }
+                        )
                     }
                 }
                 CaptureMode.CINEMATIC_VIDEO -> {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
@@ -831,7 +1018,7 @@ fun CameraScreen(
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("BITRATE:", color = Color.White.copy(alpha = 0.65f), fontSize = 10.sp)
+                            Text("BITRATE", color = MutedText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                             listOf(35, 80, 150, 200).forEach { mbps ->
                                 PillToggle(
                                     label = "${mbps}M",
@@ -846,23 +1033,38 @@ fun CameraScreen(
                 else -> {}
             }
 
-            AnimatedVisibility(visible = state.showProDrawer || state.mode == CaptureMode.PRO) {
-                ProManualControlsBar(
+            // Xiaomi Leica Tactile Pro Controls Drawer (Tick-Mark Ruler Dial + Hybrid Exposure S/ISO/M!)
+            AnimatedVisibility(
+                visible = state.showProDrawer || state.mode == CaptureMode.PRO,
+                enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+            ) {
+                XiaomiTactileProDrawer(
                     params = state.manualParams,
                     caps = state.capabilities,
-                    onSelectExposureMode = { viewModel.setExposurePriorityMode(it) },
+                    selectedDial = activeDialParam,
+                    onSelectDial = { activeDialParam = it },
+                    onSelectExposureMode = { mode ->
+                        viewModel.setExposurePriorityMode(mode)
+                        when (mode) {
+                            ExposurePriorityMode.SHUTTER_PRIORITY -> activeDialParam = ProDialParam.SHUTTER
+                            ExposurePriorityMode.ISO_PRIORITY -> activeDialParam = ProDialParam.ISO
+                            ExposurePriorityMode.AUTO -> activeDialParam = ProDialParam.EV
+                            else -> {}
+                        }
+                    },
                     onUpdate = { viewModel.updateManualParams(it) }
                 )
             }
 
-            // Part 6: Multi-Lens Optical Selector (Switches real UW / Main / Tele sensors!)
+            // Multi-Lens Optical Selector Pill Bar
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(22.dp))
-                    .background(Color(0x9914171F))
+                    .background(GlassSurface)
                     .border(1.dp, SubtleBorder, RoundedCornerShape(22.dp))
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    .padding(horizontal = 5.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val lenses = state.capabilities.availableLenses
@@ -872,19 +1074,23 @@ fun CameraScreen(
                             (state.selectedLensId == null && abs(state.zoomRatio - lens.zoomRatio) < 0.25f)
                         Box(
                             modifier = Modifier
-                                .height(34.dp)
-                                .widthIn(min = 38.dp)
-                                .clip(RoundedCornerShape(17.dp))
+                                .height(32.dp)
+                                .widthIn(min = 36.dp)
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(if (selected) AppleGold else Color.Transparent)
-                                .clickable { viewModel.selectLens(lens) }
-                                .padding(horizontal = 8.dp),
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.selectLens(lens)
+                                }
+                                .padding(horizontal = 9.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = if (selected) "${lens.label}•${lens.focalLength35mm}mm" else lens.label,
+                                text = if (selected) "${lens.label} · ${lens.focalLength35mm}mm" else lens.label,
                                 color = if (selected) Color.Black else Color.White,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.ExtraBold
                             )
                         }
                     }
@@ -893,7 +1099,7 @@ fun CameraScreen(
                         val selected = abs(state.zoomRatio - z) < 0.25f
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .clip(CircleShape)
                                 .background(if (selected) AppleGold else Color.Transparent)
                                 .clickable { viewModel.setZoom(z) },
@@ -903,6 +1109,7 @@ fun CameraScreen(
                                 text = "${z.toInt()}x",
                                 color = if (selected) Color.Black else Color.White,
                                 fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -910,68 +1117,109 @@ fun CameraScreen(
                 }
             }
 
+            // Refined Apple-Style Mode Carousel with Active Indicator Dot
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally)
+                horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally)
             ) {
                 CaptureMode.entries.forEach { mode ->
                     val active = state.mode == mode
-                    Text(
-                        text = mode.label,
-                        color = if (active) AppleGold else Color.White.copy(alpha = 0.6f),
-                        fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Medium,
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .clickable { viewModel.setMode(mode) }
-                            .padding(vertical = 4.dp)
-                    )
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.setMode(mode)
+                            }
+                            .padding(vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = mode.label,
+                            color = if (active) AppleGold else Color.White.copy(alpha = 0.55f),
+                            fontSize = 11.5.sp,
+                            fontWeight = if (active) FontWeight.ExtraBold else FontWeight.Medium,
+                            letterSpacing = 0.8.sp
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(if (active) 4.dp else 0.dp)
+                                .clip(CircleShape)
+                                .background(AppleGold)
+                        )
+                    }
                 }
             }
 
+            // Precision Shutter Deck: Live Last-Photo Thumbnail | Multi-Ring Shutter | Pro & Flip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 4.dp),
+                    .padding(horizontal = 26.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                // Live Last-Photo Thumbnail -> Opens Studio Gallery via Navigation
                 Box(
                     modifier = Modifier
-                        .size(50.dp)
+                        .size(52.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(GlassSurface)
-                        .border(1.5.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
                         .clickable { onOpenGallery() },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = Color.White)
+                    val thumb = latestThumb
+                    if (thumb != null && !thumb.isRecycled) {
+                        Image(
+                            bitmap = thumb.asImageBitmap(),
+                            contentDescription = "Open Gallery",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Gallery", tint = Color.White)
+                    }
                 }
 
+                // Precision Multi-Ring Optical Shutter Button
                 val isVideo = state.mode == CaptureMode.CINEMATIC_VIDEO
+                val ringColor = when {
+                    isVideo || state.mode == CaptureMode.SUPER_RES_8K -> LeicaRed
+                    state.mode == CaptureMode.NIGHT -> AppleGold
+                    else -> Color.White
+                }
                 Box(
                     modifier = Modifier
-                        .size(76.dp)
+                        .size(78.dp)
                         .clip(CircleShape)
-                        .border(
-                            width = 4.dp,
-                            color = when {
-                                isVideo || state.mode == CaptureMode.SUPER_RES_8K -> LeicaRed
-                                state.mode == CaptureMode.NIGHT -> AppleGold
-                                else -> Color.White
-                            },
-                            shape = CircleShape
-                        )
+                        .border(width = 3.5.dp, color = ringColor, shape = CircleShape)
                         .padding(6.dp)
                         .clip(if (state.isRecordingVideo) RoundedCornerShape(14.dp) else CircleShape)
                         .background(if (isVideo) LeicaRed else Color.White)
-                        .clickable(enabled = !state.isProcessing) { viewModel.onShutterPressed() },
+                        .clickable(enabled = !state.isProcessing) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.onShutterPressed()
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     if (state.isRecordingVideo) {
-                        Icon(Icons.Rounded.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(30.dp))
+                        Icon(
+                            Icons.Rounded.Stop,
+                            contentDescription = "Stop Recording",
+                            tint = Color.White,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    } else if (state.mode == CaptureMode.NIGHT) {
+                        Icon(
+                            Icons.Rounded.Bedtime,
+                            contentDescription = "Night Capture",
+                            tint = Color.Black,
+                            modifier = Modifier.size(26.dp)
+                        )
                     }
                 }
 
@@ -981,12 +1229,14 @@ fun CameraScreen(
                         modifier = Modifier
                             .size(44.dp)
                             .clip(CircleShape)
-                            .background(if (state.showProDrawer) AppleGold else GlassSurface)
+                            .background(if (state.showProDrawer || state.mode == CaptureMode.PRO) AppleGold else GlassSurface)
+                            .border(1.dp, SubtleBorder, CircleShape)
                     ) {
                         Icon(
                             Icons.Rounded.Tune,
-                            contentDescription = "Pro Controls",
-                            tint = if (state.showProDrawer) Color.Black else Color.White
+                            contentDescription = "Pro Dial",
+                            tint = if (state.showProDrawer || state.mode == CaptureMode.PRO) Color.Black else Color.White,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                     IconButton(
@@ -995,12 +1245,38 @@ fun CameraScreen(
                             .size(44.dp)
                             .clip(CircleShape)
                             .background(GlassSurface)
+                            .border(1.dp, SubtleBorder, CircleShape)
                     ) {
-                        Icon(Icons.Rounded.Cameraswitch, contentDescription = "Switch Lens", tint = Color.White)
+                        Icon(
+                            Icons.Rounded.Cameraswitch,
+                            contentDescription = "Switch Lens",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CineTelemetryCell(label: String, value: String, valueColor: Color) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = 0.45f),
+            fontSize = 7.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = value,
+            color = valueColor,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.ExtraBold
+        )
     }
 }
 
@@ -1014,9 +1290,9 @@ private fun LiveRgbHistogramCard(
 
     Column(
         modifier = Modifier
-            .width(126.dp)
+            .width(124.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xA80B0D13))
+            .background(Color(0xB307090E))
             .border(1.dp, SubtleBorder, RoundedCornerShape(12.dp))
             .clickable { onClick() }
             .padding(horizontal = 6.dp, vertical = 5.dp),
@@ -1032,13 +1308,13 @@ private fun LiveRgbHistogramCard(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(if (lowCrush) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.25f))
+                        .background(if (lowCrush) CyanPeak else Color.White.copy(alpha = 0.25f))
                 )
-                Text("RGB", color = Color.White.copy(alpha = 0.7f), fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                Text("RGB", color = MutedText, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (highClip) {
-                    Text("CLIP", color = LeicaRed, fontSize = 8.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("CLIP", color = LeicaRed, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.ExtraBold)
                 }
                 Box(
                     modifier = Modifier
@@ -1052,7 +1328,7 @@ private fun LiveRgbHistogramCard(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(40.dp)
+                .height(38.dp)
         ) {
             val w = size.width
             val h = size.height
@@ -1081,13 +1357,13 @@ private fun LiveRgbHistogramCard(
                     }
                 }
                 drawPath(fillPath, color = fillColor)
-                drawPath(strokePath, color = strokeColor, style = Stroke(width = 1.4f))
+                drawPath(strokePath, color = strokeColor, style = Stroke(width = 1.3f))
             }
 
             drawChannelCurve(histogram.blue, Color(0x383B82F6), Color(0xCC60A5FA))
             drawChannelCurve(histogram.green, Color(0x3822C55E), Color(0xCC4ADE80))
             drawChannelCurve(histogram.red, Color(0x38EF4444), Color(0xCCF87171))
-            drawChannelCurve(histogram.luma, Color(0x28FFFFFF), Color(0xE6FFFFFF))
+            drawChannelCurve(histogram.luma, Color(0x24FFFFFF), Color(0xE6FFFFFF))
         }
     }
 }
@@ -1104,7 +1380,7 @@ private fun DrawScope.drawExposureSunIcon(center: Offset, radius: Float, color: 
             color = color,
             start = Offset(center.x + cosA * innerR, center.y + sinA * innerR),
             end = Offset(center.x + cosA * outerR, center.y + sinA * outerR),
-            strokeWidth = 3f,
+            strokeWidth = 2.8f,
             cap = StrokeCap.Round
         )
     }
@@ -1121,14 +1397,15 @@ private fun PillToggle(
         modifier = Modifier
             .clip(RoundedCornerShape(16.dp))
             .background(if (active) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f))
-            .border(1.dp, if (active) accent else Color.White.copy(alpha = 0.2f), RoundedCornerShape(16.dp))
+            .border(1.dp, if (active) accent else Color.White.copy(alpha = 0.18f), RoundedCornerShape(16.dp))
             .clickable { onClick() }
             .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
         Text(
             text = label,
             color = if (active) accent else Color.White,
-            fontSize = 11.sp,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold
         )
     }
@@ -1156,9 +1433,11 @@ private fun formatShutterNs(ns: Long): String {
 }
 
 @Composable
-private fun ProManualControlsBar(
+private fun XiaomiTactileProDrawer(
     params: ProManualParams,
     caps: HardwareCapabilities,
+    selectedDial: ProDialParam,
+    onSelectDial: (ProDialParam) -> Unit,
     onSelectExposureMode: (ExposurePriorityMode) -> Unit,
     onUpdate: (ProManualParams) -> Unit
 ) {
@@ -1168,7 +1447,6 @@ private fun ProManualControlsBar(
     val isoMinF = caps.isoRangeMin.toFloat()
     val isoMaxF = max(caps.isoRangeMin + 50, minOf(caps.isoRangeMax, 6400)).toFloat()
 
-    // Find nearest shutter preset index
     val shutterIndex = PRO_SHUTTER_PRESETS_NS.indices.minByOrNull { idx ->
         abs(PRO_SHUTTER_PRESETS_NS[idx] - params.shutterSpeedNs)
     } ?: 6
@@ -1176,14 +1454,14 @@ private fun ProManualControlsBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xDD13161E))
-            .border(1.dp, SubtleBorder, RoundedCornerShape(16.dp))
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+            .padding(horizontal = 14.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(GlassDark)
+            .border(1.dp, SubtleBorder, RoundedCornerShape(18.dp))
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Hybrid Exposure Priority Mode Selector: AUTO | S (Shutter Priority) | ISO (ISO Priority) | M (Manual) | AF/MF | AWB/WB
+        // Exposure Priority Pills: AUTO | S | ISO | M | AF/MF | AWB/WB
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1209,11 +1487,9 @@ private fun ProManualControlsBar(
                     active = isMf,
                     accent = MintOptimal,
                     onClick = {
-                        onUpdate(
-                            params.copy(
-                                manualFocusDistance = if (isMf) null else (maxDiopter * 0.25f)
-                            )
-                        )
+                        val nextDist = if (isMf) null else (maxDiopter * 0.25f)
+                        onUpdate(params.copy(manualFocusDistance = nextDist))
+                        if (nextDist != null) onSelectDial(ProDialParam.FOCUS)
                     }
                 )
             }
@@ -1221,93 +1497,141 @@ private fun ProManualControlsBar(
                 label = if (params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL) "${params.whiteBalanceKelvin}K" else "AWB",
                 active = params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL,
                 accent = LeicaRed,
-                onClick = { onUpdate(params.copy(manualWhiteBalance = !params.manualWhiteBalance)) }
+                onClick = {
+                    val nextWb = !params.manualWhiteBalance
+                    onUpdate(params.copy(manualWhiteBalance = nextWb))
+                    if (nextWb) onSelectDial(ProDialParam.WB)
+                }
             )
         }
 
-        // Manual Focus Pull Slider
-        if (caps.supportsFocusDistanceControl && params.manualFocusDistance != null) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("MF", color = MintOptimal, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
-                Slider(
-                    value = params.manualFocusDistance.coerceIn(0f, maxDiopter),
-                    onValueChange = { onUpdate(params.copy(manualFocusDistance = it)) },
-                    valueRange = 0f..maxDiopter,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = MintOptimal, activeTrackColor = MintOptimal)
-                )
-                val distLabel = if (params.manualFocusDistance < 0.12f) "∞" else String.format("%.1fD", params.manualFocusDistance)
-                Text(distLabel, color = MintOptimal, fontSize = 10.sp, modifier = Modifier.width(44.dp))
-            }
-        }
-
-        // Shutter Speed Slider (Locked in S & M modes!)
-        if (params.exposureMode == ExposurePriorityMode.SHUTTER_PRIORITY ||
-            params.exposureMode == ExposurePriorityMode.MANUAL
+        // Xiaomi Leica Parameter Tiles Row (Tap a parameter to attach it to the Tactile Ruler Wheel!)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("S", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
-                Slider(
-                    value = shutterIndex.toFloat(),
-                    onValueChange = { idx ->
-                        val pickedNs = PRO_SHUTTER_PRESETS_NS[idx.toInt().coerceIn(0, PRO_SHUTTER_PRESETS_NS.lastIndex)]
-                            .coerceIn(caps.exposureRangeNsMin, caps.exposureRangeNsMax)
-                        onUpdate(params.copy(shutterSpeedNs = pickedNs))
-                    },
-                    valueRange = 0f..PRO_SHUTTER_PRESETS_NS.lastIndex.toFloat(),
-                    steps = PRO_SHUTTER_PRESETS_NS.size - 2,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
-                )
-                Text(formatShutterNs(params.shutterSpeedNs), color = AppleGold, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(44.dp))
+            val dialTabs = buildList {
+                if (caps.supportsManualExposureBracket) {
+                    add(Triple(ProDialParam.SHUTTER, formatShutterNs(params.shutterSpeedNs), AppleGold))
+                    add(Triple(ProDialParam.ISO, "${params.iso}", AppleGold))
+                }
+                add(Triple(ProDialParam.EV, String.format("%+.1f", params.evCompensation * caps.evStep), Color.White))
+                add(Triple(ProDialParam.WB, if (params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL) "${params.whiteBalanceKelvin}K" else "AUTO", LeicaRed))
+                if (caps.supportsFocusDistanceControl) {
+                    val mfTxt = params.manualFocusDistance?.let { if (it < 0.12f) "∞" else String.format("%.1fD", it) } ?: "AF"
+                    add(Triple(ProDialParam.FOCUS, mfTxt, MintOptimal))
+                }
+            }
+
+            dialTabs.forEach { (param, valTxt, accent) ->
+                val active = selectedDial == param
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) accent.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.05f))
+                        .border(1.dp, if (active) accent else Color.Transparent, RoundedCornerShape(10.dp))
+                        .clickable {
+                            onSelectDial(param)
+                            when (param) {
+                                ProDialParam.SHUTTER -> if (params.exposureMode == ExposurePriorityMode.AUTO) onSelectExposureMode(ExposurePriorityMode.SHUTTER_PRIORITY)
+                                ProDialParam.ISO -> if (params.exposureMode == ExposurePriorityMode.AUTO) onSelectExposureMode(ExposurePriorityMode.ISO_PRIORITY)
+                                ProDialParam.WB -> if (!params.manualWhiteBalance) onUpdate(params.copy(manualWhiteBalance = true))
+                                ProDialParam.FOCUS -> if (params.manualFocusDistance == null) onUpdate(params.copy(manualFocusDistance = maxDiopter * 0.25f))
+                                else -> {}
+                            }
+                        }
+                        .padding(vertical = 5.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = param.shortLabel,
+                        color = if (active) accent else MutedText,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = valTxt,
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
-        // ISO Slider (Locked in ISO & M modes!)
-        if (params.exposureMode == ExposurePriorityMode.ISO_PRIORITY ||
-            params.exposureMode == ExposurePriorityMode.MANUAL
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("ISO", color = AppleGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
-                Slider(
-                    value = params.iso.toFloat().coerceIn(isoMinF, isoMaxF),
-                    onValueChange = { onUpdate(params.copy(iso = it.toInt())) },
-                    valueRange = isoMinF..isoMaxF,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
+        // Interactive Tactile Tick-Mark Ruler Wheel bound to the active Pro parameter
+        when (selectedDial) {
+            ProDialParam.SHUTTER -> {
+                TactileRulerDial(
+                    label = "Shutter Speed (${params.exposureMode.shortLabel})",
+                    valueText = formatShutterNs(params.shutterSpeedNs),
+                    normalizedValue = shutterIndex.toFloat() / PRO_SHUTTER_PRESETS_NS.lastIndex.toFloat(),
+                    accentColor = AppleGold,
+                    tickCount = PRO_SHUTTER_PRESETS_NS.size * 2,
+                    onNormalizedChange = { n ->
+                        val idx = (n * PRO_SHUTTER_PRESETS_NS.lastIndex).roundToInt().coerceIn(0, PRO_SHUTTER_PRESETS_NS.lastIndex)
+                        val pickedNs = PRO_SHUTTER_PRESETS_NS[idx].coerceIn(caps.exposureRangeNsMin, caps.exposureRangeNsMax)
+                        val nextMode = if (params.exposureMode == ExposurePriorityMode.AUTO) ExposurePriorityMode.SHUTTER_PRIORITY else params.exposureMode
+                        onUpdate(params.copy(exposureMode = nextMode, shutterSpeedNs = pickedNs))
+                    }
                 )
-                Text("${params.iso}", color = AppleGold, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(44.dp))
             }
-        }
-
-        // EV Compensation Slider (Available in AUTO, S, and ISO hybrid modes!)
-        if (params.exposureMode != ExposurePriorityMode.MANUAL) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("EV", color = Color.White.copy(alpha = 0.75f), fontSize = 11.sp, modifier = Modifier.width(34.dp))
-                Slider(
-                    value = params.evCompensation.toFloat().coerceIn(safeMinEv, safeMaxEv),
-                    onValueChange = { onUpdate(params.copy(evCompensation = it.toInt())) },
-                    valueRange = safeMinEv..safeMaxEv,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = AppleGold, activeTrackColor = AppleGold)
+            ProDialParam.ISO -> {
+                TactileRulerDial(
+                    label = "ISO Sensitivity (${params.exposureMode.shortLabel})",
+                    valueText = "ISO ${params.iso}",
+                    normalizedValue = ((params.iso - isoMinF) / (isoMaxF - isoMinF).coerceAtLeast(1f)).coerceIn(0f, 1f),
+                    accentColor = AppleGold,
+                    tickCount = 40,
+                    onNormalizedChange = { n ->
+                        val nextIso = (isoMinF + n * (isoMaxF - isoMinF)).roundToInt()
+                        val nextMode = if (params.exposureMode == ExposurePriorityMode.AUTO) ExposurePriorityMode.ISO_PRIORITY else params.exposureMode
+                        onUpdate(params.copy(exposureMode = nextMode, iso = nextIso))
+                    }
                 )
-                val evTxt = String.format("%+.1f", params.evCompensation * caps.evStep)
-                Text(evTxt, color = Color.White, fontSize = 10.sp, modifier = Modifier.width(44.dp))
             }
-        }
-
-        // White Balance Kelvin Slider
-        if (params.manualWhiteBalance || params.exposureMode == ExposurePriorityMode.MANUAL) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("WB", color = LeicaRed, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(34.dp))
-                Slider(
-                    value = params.whiteBalanceKelvin.toFloat(),
-                    onValueChange = { onUpdate(params.copy(whiteBalanceKelvin = it.toInt(), manualWhiteBalance = true)) },
-                    valueRange = 2800f..8500f,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = LeicaRed, activeTrackColor = LeicaRed)
+            ProDialParam.EV -> {
+                TactileRulerDial(
+                    label = "Exposure Bias",
+                    valueText = String.format("%+.1f EV", params.evCompensation * caps.evStep),
+                    normalizedValue = ((params.evCompensation - safeMinEv) / (safeMaxEv - safeMinEv).coerceAtLeast(1f)).coerceIn(0f, 1f),
+                    accentColor = AppleGold,
+                    tickCount = (safeMaxEv - safeMinEv).toInt().coerceIn(12, 36),
+                    onNormalizedChange = { n ->
+                        val nextEv = (safeMinEv + n * (safeMaxEv - safeMinEv)).roundToInt()
+                        onUpdate(params.copy(evCompensation = nextEv))
+                    }
                 )
-                Text("${params.whiteBalanceKelvin}K", color = LeicaRed, fontSize = 10.sp, modifier = Modifier.width(44.dp))
+            }
+            ProDialParam.WB -> {
+                TactileRulerDial(
+                    label = "White Balance Kelvin",
+                    valueText = "${params.whiteBalanceKelvin}K",
+                    normalizedValue = ((params.whiteBalanceKelvin - 2800f) / (8500f - 2800f)).coerceIn(0f, 1f),
+                    accentColor = LeicaRed,
+                    tickCount = 38,
+                    onNormalizedChange = { n ->
+                        val k = ((2800f + n * (8500f - 2800f)) / 50f).roundToInt() * 50
+                        onUpdate(params.copy(whiteBalanceKelvin = k, manualWhiteBalance = true))
+                    }
+                )
+            }
+            ProDialParam.FOCUS -> {
+                val curMf = (params.manualFocusDistance ?: (maxDiopter * 0.25f)).coerceIn(0f, maxDiopter)
+                TactileRulerDial(
+                    label = "Manual Focus Pull",
+                    valueText = if (curMf < 0.12f) "∞ Infinity" else String.format("%.2f Diopter", curMf),
+                    normalizedValue = (curMf / maxDiopter).coerceIn(0f, 1f),
+                    accentColor = MintOptimal,
+                    tickCount = 44,
+                    onNormalizedChange = { n ->
+                        onUpdate(params.copy(manualFocusDistance = n * maxDiopter))
+                    }
+                )
             }
         }
     }

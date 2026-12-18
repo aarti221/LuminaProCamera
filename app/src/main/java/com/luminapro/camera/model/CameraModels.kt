@@ -70,6 +70,20 @@ enum class PortraitBrushTool(val label: String) {
     PAN_ZOOM("Pan / Zoom")
 }
 
+enum class HudStyle(val label: String, val fullLabel: String) {
+    APPLE_CLEAN("CLEAN", "Apple Clean"),
+    LUMINA_HYBRID("HYBRID", "Lumina Hybrid"),
+    BLACKMAGIC_CINE("CINE", "Blackmagic Cine")
+}
+
+enum class ProDialParam(val shortLabel: String, val fullLabel: String) {
+    SHUTTER("S", "Shutter"),
+    ISO("ISO", "ISO"),
+    EV("EV", "Exposure"),
+    WB("WB", "White Balance"),
+    FOCUS("MF", "Focus")
+}
+
 enum class ColorProfile(val label: String, val lutIndex: Int) {
     APPLE_NATURAL("Apple Natural", 0),
     LEICA_VIBRANT("Leica Vibrant", 1),
@@ -276,6 +290,8 @@ data class CameraUiState(
     val showGrid: Boolean = true,
     val volumeButtonShutterEnabled: Boolean = true,
     val showProDrawer: Boolean = false,
+    val showTopToolsDrawer: Boolean = false,
+    val hudStyle: HudStyle = HudStyle.LUMINA_HYBRID,
     val showHistogram: Boolean = true,
     val focusPeakingEnabled: Boolean = false,
     val peakingColor: PeakingColor = PeakingColor.RED,

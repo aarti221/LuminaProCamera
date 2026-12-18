@@ -71,33 +71,14 @@ private fun formatDurationMs(ms: Long): String {
 fun AdaptiveGalleryScreen(
     viewModel: CameraViewModel,
     widthSizeClass: WindowWidthSizeClass,
-    onBackToCamera: () -> Unit
+    onBackToCamera: () -> Unit,
+    onOpenMediaItem: (GalleryMediaItem) -> Unit
 ) {
     val items by viewModel.galleryItems.collectAsState()
-    var selectedItem by remember { mutableStateOf<GalleryMediaItem?>(null) }
     var activeFilter by remember { mutableStateOf(GalleryMediaFilter.ALL) }
 
     LaunchedEffect(Unit) {
         viewModel.refreshGallery()
-    }
-
-    if (selectedItem != null) {
-        if (selectedItem!!.isVideo) {
-            VideoGradingPlayerScreen(
-                item = selectedItem!!,
-                viewModel = viewModel,
-                isExpandedScreen = (widthSizeClass == WindowWidthSizeClass.Expanded),
-                onClose = { selectedItem = null }
-            )
-        } else {
-            ColorGradingEditorScreen(
-                item = selectedItem!!,
-                viewModel = viewModel,
-                isExpandedScreen = (widthSizeClass == WindowWidthSizeClass.Expanded),
-                onClose = { selectedItem = null }
-            )
-        }
-        return
     }
 
     val filteredItems = remember(items, activeFilter) {
@@ -192,7 +173,7 @@ fun AdaptiveGalleryScreen(
                         GalleryThumbnailTile(
                             item = media,
                             viewModel = viewModel,
-                            onClick = { selectedItem = media }
+                            onClick = { onOpenMediaItem(media) }
                         )
                     }
                 }
@@ -326,11 +307,12 @@ private fun GalleryThumbnailTile(
 // =============================================================================
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun VideoGradingPlayerScreen(
+fun VideoGradingPlayerScreen(
     item: GalleryMediaItem,
     viewModel: CameraViewModel,
     isExpandedScreen: Boolean,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onReturnHome: () -> Unit = onClose
 ) {
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -357,11 +339,7 @@ private fun VideoGradingPlayerScreen(
         playerViewRef?.updateGrade(params, applyLogToRec709, showOriginal)
     }
 
-    // NOTE: playerViewRef must NOT be a DisposableEffect key. It flips null -> view when the
-    // AndroidView factory runs; keying on it would fire onDispose on the brand-new view,
-    // releasing the MediaPlayer and its surfaces before playback starts (black video).
-    // Reading the delegated state inside the callbacks already yields the latest view.
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, playerViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> playerViewRef?.onResume()
@@ -398,6 +376,9 @@ private fun VideoGradingPlayerScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onReturnHome) {
+                        Icon(Icons.Rounded.PhotoCamera, contentDescription = "Camera Home", tint = Color.White.copy(alpha = 0.85f))
+                    }
                     IconButton(onClick = { showOriginal = !showOriginal }) {
                         Icon(
                             Icons.Rounded.Compare,
@@ -614,11 +595,12 @@ private fun VideoGradingPlayerScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ColorGradingEditorScreen(
+fun ColorGradingEditorScreen(
     item: GalleryMediaItem,
     viewModel: CameraViewModel,
     isExpandedScreen: Boolean,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onReturnHome: () -> Unit = onClose
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -847,6 +829,9 @@ private fun ColorGradingEditorScreen(
                     )
                 },
                 actions = {
+                    IconButton(onClick = onReturnHome) {
+                        Icon(Icons.Rounded.PhotoCamera, contentDescription = "Camera Home", tint = Color.White.copy(alpha = 0.85f))
+                    }
                     if (activeTab == GalleryEditorTab.PORTRAIT_STUDIO) {
                         IconButton(onClick = { showMaskOverlay = !showMaskOverlay }) {
                             Icon(
