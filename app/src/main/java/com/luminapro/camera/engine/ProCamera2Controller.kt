@@ -2707,7 +2707,7 @@ class ProCamera2Controller(private val context: Context) {
         val activeArrayRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         val arrayMp = when {
             pixelArraySize != null -> (pixelArraySize.width.toLong() * pixelArraySize.height.toLong()) / 1_000_000f
-            activeArrayRect != null -> (activeArrayRect.width.toLong() * activeArrayRect.height.toLong()) / 1_000_000f
+            activeArrayRect != null -> (activeArrayRect.width().toLong() * activeArrayRect.height().toLong()) / 1_000_000f
             else -> 0f
         }
 
