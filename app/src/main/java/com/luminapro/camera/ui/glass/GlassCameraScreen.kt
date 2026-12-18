@@ -296,10 +296,10 @@ fun GlassCameraScreen(
                     .padding(horizontal = 18.dp, vertical = 20.dp)
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    CircularProgressIndicator(color = palette.gold, modifier = Modifier.size(34.dp), strokeWidth = 3.dp)
+                    CircularProgressIndicator(color = Color.White, modifier = Modifier.size(34.dp), strokeWidth = 3.dp)
                     Text(state.processingTitle.ifBlank { "PROCESSING" }, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     if (state.processingSubtitle.isNotBlank()) {
-                        Text(state.processingSubtitle, color = palette.gold, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                        Text(state.processingSubtitle, color = Color.White, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                     }
                     GlassProgressBar(state.processingProgress)
                 }
@@ -326,7 +326,7 @@ fun GlassCameraScreen(
                         .padding(12.dp)
                 ) {
                     Text("${state.countdownRemainingSec}", color = Color.White, fontSize = 66.sp, fontWeight = FontWeight.ExtraBold)
-                    Text("SELF-TIMER · TAP TO CANCEL", color = palette.gold, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("SELF-TIMER · TAP TO CANCEL", color = Color.White, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -372,13 +372,14 @@ fun GlassCameraScreen(
                 }
             }
 
-            // Mode pills.
+            // Focused main mode pills (PHOTO, CINEMATIC, PORTRAIT) — other modes open from MORE
+            val mainModes = listOf(CaptureMode.PHOTO, CaptureMode.CINEMATIC_VIDEO, CaptureMode.PORTRAIT_8F)
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CaptureMode.entries.forEach { mode ->
+                mainModes.forEach { mode ->
                     val active = state.mode == mode
                     val recording = (mode == CaptureMode.CINEMATIC_VIDEO && state.isRecordingVideo) ||
                         (mode == CaptureMode.TIMELAPSE && state.isRecordingTimelapse)
@@ -472,10 +473,9 @@ fun GlassCameraScreen(
         }
 
         if (showSettings) {
-            GlassSettingsSheet(
+            GlassCompleteSettingsSheet(
                 viewModel = viewModel,
-                onDismiss = { showSettings = false },
-                onReplayLaunch = onReplayLaunch
+                onDismiss = { showSettings = false }
             )
         }
 
@@ -507,71 +507,81 @@ private fun GlassTopCapsule(state: CameraUiState, viewModel: CameraViewModel, on
             .clip(RoundedCornerShape(26.dp))
             .background(p.glass)
             .border(1.dp, p.stroke, RoundedCornerShape(26.dp))
-            .padding(horizontal = 6.dp, vertical = 5.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        GlassSq(
-            icon = when (state.flash) {
-                FlashSetting.OFF -> Icons.Rounded.FlashOff
-                FlashSetting.AUTO -> Icons.Rounded.FlashAuto
-                FlashSetting.ON -> Icons.Rounded.FlashOn
-            },
-            value = state.flash.label,
-            active = state.flash != FlashSetting.OFF,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
-        ) { viewModel.cycleFlash() }
-
-        GlassSq(
-            icon = if (isVideo) Icons.Rounded.MovieCreation else Icons.Rounded.PhotoCamera,
-            value = if (isVideo) {
-                if (state.videoDynamicRange == VideoDynamicRange.HLG10) "HLG" else state.videoDynamicRange.label
-            } else formatShort(state.outputFormat),
-            active = if (isVideo) state.videoDynamicRange != VideoDynamicRange.SDR else state.outputFormat != OutputFormat.JPEG,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
-        ) {
-            if (isVideo) viewModel.cycleVideoDynamicRange() else viewModel.cycleOutputFormat()
+        // Left group: Format & Sensor/FPS
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            GlassSq(
+                icon = if (isVideo) Icons.Rounded.MovieCreation else Icons.Rounded.PhotoCamera,
+                value = if (isVideo) state.videoDynamicRange.label else formatShort(state.outputFormat),
+                active = if (isVideo) state.videoDynamicRange != VideoDynamicRange.SDR else state.outputFormat != OutputFormat.JPEG,
+                size = 42.dp, radius = 13.dp, iconSize = 15.dp
+            ) {
+                if (isVideo) viewModel.cycleVideoDynamicRange() else viewModel.cycleOutputFormat()
+            }
+            GlassSq(
+                icon = Icons.Rounded.ShutterSpeed,
+                value = if (isVideo) "${state.videoFps}" else if (state.useMaxSensorArea) "${state.capabilities.maxSensorMegapixels.toInt()}MP" else "STD",
+                active = if (isVideo) state.videoFps != 30 else state.useMaxSensorArea,
+                size = 42.dp, radius = 13.dp, iconSize = 15.dp
+            ) {
+                if (isVideo) viewModel.toggleVideoFps() else viewModel.toggleMaxSensorArea()
+            }
         }
 
-        GlassSq(
-            icon = Icons.Rounded.ShutterSpeed,
-            value = if (isVideo) "${state.videoFps}" else if (state.useMaxSensorArea) "${state.capabilities.maxSensorMegapixels.toInt()}MP" else "STD",
-            active = if (isVideo) state.videoFps != 30 else state.useMaxSensorArea,
-            tone = if (isVideo) GlassTone.GOLD else GlassTone.RED,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
+        // Center badge: Active mode & HUD style in clean white
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.White.copy(alpha = 0.08f))
+                .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
+                .clickable { viewModel.cycleHudStyle() }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
         ) {
-            if (isVideo) viewModel.toggleVideoFps() else viewModel.toggleMaxSensorArea()
+            Text(
+                text = "${state.mode.label} · ${state.hudStyle.label}",
+                color = Color.White,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
         }
 
-        GlassSq(
-            icon = Icons.Rounded.GridView,
-            value = state.hudStyle.label,
-            active = state.hudStyle != HudStyle.APPLE_CLEAN,
-            tone = GlassTone.CYAN,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
-        ) { viewModel.cycleHudStyle() }
-
-        GlassSq(
-            icon = Icons.Rounded.Timer,
-            value = if (state.selfTimer == SelfTimerOption.OFF) "OFF" else state.selfTimer.label,
-            active = state.selfTimer != SelfTimerOption.OFF,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
-        ) { viewModel.cycleSelfTimer() }
-
-        GlassSq(
-            icon = Icons.Rounded.Tune,
-            value = "TOOLS",
-            active = state.showTopToolsDrawer,
-            tone = GlassTone.CYAN,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
-        ) { viewModel.toggleTopToolsDrawer() }
-
-        GlassSq(
-            icon = Icons.Rounded.Settings,
-            value = "LAB",
-            active = false,
-            size = 43.dp, radius = 13.dp, iconSize = 15.dp
-        ) { onOpenSettings() }
+        // Right group: Flash, Timer, More Drawer, Settings
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            GlassSq(
+                icon = when (state.flash) {
+                    FlashSetting.OFF -> Icons.Rounded.FlashOff
+                    FlashSetting.AUTO -> Icons.Rounded.FlashAuto
+                    FlashSetting.ON -> Icons.Rounded.FlashOn
+                },
+                value = state.flash.label,
+                active = state.flash != FlashSetting.OFF,
+                size = 42.dp, radius = 13.dp, iconSize = 15.dp
+            ) { viewModel.cycleFlash() }
+            GlassSq(
+                icon = Icons.Rounded.Timer,
+                value = if (state.selfTimer == SelfTimerOption.OFF) "OFF" else state.selfTimer.label,
+                active = state.selfTimer != SelfTimerOption.OFF,
+                size = 42.dp, radius = 13.dp, iconSize = 15.dp
+            ) { viewModel.cycleSelfTimer() }
+            GlassSq(
+                icon = Icons.Rounded.Tune,
+                value = "MORE",
+                active = state.showTopToolsDrawer,
+                size = 42.dp, radius = 13.dp, iconSize = 15.dp
+            ) { viewModel.toggleTopToolsDrawer() }
+            GlassSq(
+                icon = Icons.Rounded.Settings,
+                value = "SET",
+                active = false,
+                size = 42.dp, radius = 13.dp, iconSize = 15.dp
+            ) { onOpenSettings() }
+        }
     }
 }
 
@@ -730,7 +740,7 @@ private fun GlassScopeStack(state: CameraUiState, modifier: Modifier = Modifier)
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.width(140.dp)) {
-                    Text(title, color = p.cyan, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text(title, color = Color.White, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                     Text(value, color = p.text, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                 }
                 Canvas(modifier = Modifier.size(width = 140.dp, height = 78.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.4f))) {
@@ -756,7 +766,7 @@ private fun GlassScopeStack(state: CameraUiState, modifier: Modifier = Modifier)
                 verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.width(140.dp)) {
-                    Text("VU · AUDIO", color = p.cyan, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Text("VU · AUDIO", color = Color.White, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                     Text("${if (state.audioConfig.gainDb > 0) "+" else ""}${state.audioConfig.gainDb} dB", color = p.text, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Bottom) {
@@ -893,7 +903,7 @@ private fun GlassZoomRow(state: CameraUiState, viewModel: CameraViewModel) {
                 ) {
                     Text(
                         lens.lensTag,
-                        color = if (selected) Color.Black else Color.White.copy(alpha = 0.78f),
+                        color = Color.White,
                         fontSize = 9.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
@@ -917,7 +927,7 @@ private fun GlassZoomRow(state: CameraUiState, viewModel: CameraViewModel) {
                 ) {
                     Text(
                         if (z == 1f) "1×" else "${z}×",
-                        color = if (selected) Color.Black else Color.White.copy(alpha = 0.78f),
+                        color = Color.White,
                         fontSize = 9.5.sp,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold
@@ -1014,6 +1024,122 @@ private fun GlassShutter(state: CameraUiState, viewModel: CameraViewModel) {
                 }
             }
             state.countdownRemainingSec > 0 -> Icon(Icons.Rounded.Close, contentDescription = "Cancel timer", tint = Color.Black, modifier = Modifier.size(28.dp))
+        }
+    }
+}
+
+// MORE_MODES_SHEET_V37: Clean grid sheet for secondary & specialized capture modes
+@Composable
+private fun MoreModesGridSheet(
+    currentMode: CaptureMode,
+    starShotEnabled: Boolean,
+    onSelectMode: (CaptureMode) -> Unit,
+    onToggleStarShot: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val entries = listOf(
+        Triple(CaptureMode.NIGHT, "NIGHT", "Low-light stack"),
+        Triple(CaptureMode.PRO, "PRO", "Manual ISO/S/WB"),
+        Triple(CaptureMode.SUPER_RES_8K, "HI-RES", "Full sensor HDR"),
+        Triple(CaptureMode.LONG_EXPOSURE, "LONG EXP", "Trails & ND blur"),
+        Triple(CaptureMode.TIMELAPSE, "TIMELAPSE", "Interval capture"),
+        Triple(CaptureMode.CINEMATIC_VIDEO, "CINE LOG", "4K & scopes")
+    )
+    androidx.compose.material3.Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+        color = Color(0xCC121418),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+    ) {
+        androidx.compose.foundation.layout.Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                androidx.compose.material3.Text(
+                    text = "MORE MODES",
+                    style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+                    color = Color.White.copy(alpha = 0.9f)
+                )
+                androidx.compose.material3.TextButton(onClick = onDismiss) {
+                    androidx.compose.material3.Text("Done", color = Color(0xFFFFD60A))
+                }
+            }
+            entries.chunked(3).forEach { rowItems ->
+                androidx.compose.foundation.layout.Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    rowItems.forEach { (mode, title, subtitle) ->
+                        val active = (currentMode == mode)
+                        androidx.compose.material3.Surface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    onSelectMode(mode)
+                                    onDismiss()
+                                },
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+                            color = if (active) Color(0x33FFD60A) else Color.White.copy(alpha = 0.08f),
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (active) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.14f)
+                            )
+                        ) {
+                            androidx.compose.foundation.layout.Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                androidx.compose.material3.Text(
+                                    text = title,
+                                    style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                                    color = if (active) Color(0xFFFFD60A) else Color.White
+                                )
+                                androidx.compose.material3.Text(
+                                    text = subtitle,
+                                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.65f),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            androidx.compose.material3.Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onToggleStarShot() },
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                color = if (starShotEnabled) Color(0x33FFD60A) else Color.White.copy(alpha = 0.07f),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (starShotEnabled) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.14f)
+                )
+            ) {
+                androidx.compose.foundation.layout.Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    androidx.compose.material3.Text(
+                        text = "Star Shot (Up to 5m Stack)",
+                        style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                        color = Color.White
+                    )
+                    androidx.compose.material3.Text(
+                        text = if (starShotEnabled) "ON" else "OFF",
+                        style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                        color = if (starShotEnabled) Color(0xFFFFD60A) else Color.White.copy(alpha = 0.6f)
+                    )
+                }
+            }
         }
     }
 }

@@ -524,3 +524,137 @@ fun GlassUpdateDialog(
         }
     }
 }
+
+
+// V38: Complete Settings Toggle & Control Sheet wiring every camera toggle to CameraViewModel
+@Composable
+fun GlassCompleteSettingsSheet(
+    viewModel: com.luminapro.camera.ui.CameraViewModel,
+    onDismiss: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsState()
+    val p = LocalGlassPalette.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val hasLocationPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+        context,
+        android.Manifest.permission.ACCESS_FINE_LOCATION
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+        androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    val locationLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val granted = perms[android.Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            perms[android.Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            viewModel.toggleGpsGeoTagging(true)
+        } else {
+            viewModel.showToast("Location permission denied")
+        }
+    }
+
+    androidx.compose.foundation.layout.Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.62f))
+            .clickable { onDismiss() }
+    ) {
+        androidx.compose.material3.Surface(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .clickable(enabled = false) {},
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            color = p.sheet,
+            border = androidx.compose.foundation.BorderStroke(1.dp, p.stroke)
+        ) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "CAMERA & PRO CONTROLS",
+                        color = p.text,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                    GlassPill("DONE", active = true, tone = GlassTone.GOLD) { onDismiss() }
+                }
+
+                androidx.compose.foundation.layout.Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                        .verticalScroll(androidx.compose.foundation.rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("CAPTURE & LOW LIGHT", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    GlassSwitch("HDR Bracketing (-2/+2 EV)", state.hdrBracketingEnabled) { viewModel.toggleHdrBracketing() }
+                    GlassSwitch("Ultra HDR Gainmap", state.ultraHdrEnabled) { viewModel.toggleUltraHdr() }
+                    GlassSwitch("Low Light Boost Preview", state.lowLightBoostEnabled) { viewModel.toggleLowLightBoost() }
+                    GlassSwitch("Star Shot Mode (Up to 5m)", state.starShot.enabled) { viewModel.toggleStarShotMode() }
+                    GlassSwitch("Sub-Pixel Star Alignment", state.starShot.starAlignEnabled) { viewModel.toggleStarShotAlignment() }
+                    GlassSwitch("Motion Photo Clip", state.motionPhotoConfig.enabled) { viewModel.toggleMotionPhoto() }
+
+                    Text("FOCUS, FRAMING & DISPLAY", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    GlassSwitch("DSLR 9-Point Multi-AF", state.dslrAf.enabled) { viewModel.toggleDslrMultiPointAf() }
+                    GlassSwitch("AI Composition Auto-Shutter", state.aiCompositionEnabled) { viewModel.toggleAiComposition() }
+                    GlassSwitch("Viewfinder Grid", state.showGrid) { viewModel.toggleGrid() }
+                    GlassSwitch("GPU Focus Peaking", state.focusPeakingEnabled) { viewModel.toggleFocusPeaking() }
+                    GlassSwitch("Highlight Zebras (94% IRE)", state.zebrasEnabled) { viewModel.toggleZebras() }
+                    GlassSwitch("IRE False Color Scope", state.falseColorEnabled) { viewModel.toggleFalseColor() }
+                    GlassSwitch("Rec.709 Log Monitoring Assist", state.logToRec709Assist) { viewModel.toggleLogToRec709Assist() }
+                    GlassSwitch(
+                        "Adaptive Refresh (${state.activeRefreshRateHz}Hz)",
+                        state.refreshRateMode == com.luminapro.camera.model.RefreshRateMode.AUTO_ADAPTIVE
+                    ) { viewModel.toggleRefreshRateMode() }
+
+                    Text("AUDIO, HARDWARE & PRESETS", color = p.muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    GlassSwitch("Hardware Noise Suppressor", state.audioConfig.noiseSuppressorEnabled) { viewModel.toggleAudioNoiseSuppressor() }
+                    GlassSwitch("Wind Filter (120Hz High-Pass)", state.audioConfig.windHighPassEnabled) { viewModel.toggleAudioWindFilter() }
+                    GlassSwitch("Volume Button Shutter", state.volumeButtonShutterEnabled) { viewModel.toggleVolumeButtonShutter() }
+                    GlassSwitch("GPS EXIF Geo-Tagging", state.gpsGeoTagEnabled) {
+                        if (hasLocationPerm) {
+                            viewModel.toggleGpsGeoTagging(true)
+                        } else {
+                            locationLauncher.launch(
+                                arrayOf(
+                                    android.Manifest.permission.ACCESS_FINE_LOCATION,
+                                    android.Manifest.permission.ACCESS_COARSE_LOCATION
+                                )
+                            )
+                        }
+                    }
+                    GlassSwitch("Mode Deep Customization", state.modeCustomization.deepCustomizationEnabled) {
+                        viewModel.toggleModeDeepCustomization(!state.modeCustomization.deepCustomizationEnabled)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    GlassButton("Reset Defaults", tone = GlassTone.RED, modifier = Modifier.weight(1f)) {
+                        viewModel.resetAllCameraSettingsToDefaults()
+                    }
+                    GlassButton("Close", tone = GlassTone.NEUTRAL, modifier = Modifier.weight(1f)) {
+                        onDismiss()
+                    }
+                }
+            }
+        }
+    }
+}
